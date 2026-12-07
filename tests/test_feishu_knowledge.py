@@ -291,6 +291,53 @@ class SnapshotTests(unittest.TestCase):
 
 
 class BotTests(unittest.TestCase):
+    def test_whitelist_reply_bypasses_rag_and_uses_its_own_dedupe(self):
+        for command in ('帮我加白名单', '帮我去除白名单'):
+            for prefix in ('', '@_user_1 ', '@_user_1'):
+                with self.subTest(command=command, prefix=prefix):
+                    text = f'{command} NoSavepointStepInterval'
+                    message = NS(chat_id='allowed', chat_type='group', message_id='om_reply', parent_id='om_alert',
+                                 create_time=str(bot._BOT_START_TIME * 1000), message_type='text',
+                                 mentions=[NS(key='@_user_1', id=NS(open_id='ou_bot'))] if prefix else [],
+                                 content=json.dumps({'text': prefix + text}))
+                    sender = NS(sender_type='user')
+                    data = NS(event=NS(sender=sender, message=message))
+                    workflow = Mock(settings=NS(chats={'allowed'}))
+                    with patch.object(config, 'ALLOWED_CHAT_IDS', {'allowed'}), \
+                            patch.object(bot, '_processed_ids', {'om_reply'}), \
+                            patch.object(bot, '_quoted_message') as quote, patch.object(bot, '_handle_text_message') as rag:
+                        bot.do_p2_im_message_receive_v1(data, object(), workflow, 'ou_bot')
+                    workflow.enqueue.assert_called_once_with(message, sender, text)
+                    quote.assert_not_called()
+                    rag.assert_not_called()
+
+    def test_whitelist_notice_when_disabled_wrong_group_or_mention_not_ours(self):
+        enabled = Mock(settings=NS(chats={'allowed'}))
+        different_group = Mock(settings=NS(chats={'another'}))
+        sender = NS(sender_type='user')
+        cases = [
+            (None, [NS(key='@_user_1', id=NS(open_id='ou_bot'))], '未配置可用'),
+            (different_group, [], '当前群未启用'),
+            (enabled, [NS(key='@_user_1', id=NS(open_id='ou_someone_else'))], '只 @ 本机器人'),
+            (enabled, [], '只 @ 本机器人'),
+        ]
+        for workflow, mentions, expected in cases:
+            with self.subTest(expected=expected):
+                message = NS(chat_id='allowed', chat_type='group', message_id='om_reply', parent_id='om_alert',
+                             create_time=str(bot._BOT_START_TIME * 1000), message_type='text', mentions=mentions,
+                             content=json.dumps({'text': '@_user_1 帮我加白名单'}))
+                data = NS(event=NS(sender=sender, message=message))
+                with patch.object(config, 'ALLOWED_CHAT_IDS', {'allowed'}), \
+                        patch.object(bot, '_handle_text_message') as rag, \
+                        patch('document_actions.check_whitelist.router.FeishuMessages') as feishu:
+                    bot.do_p2_im_message_receive_v1(data, object(), workflow, 'ou_bot')
+                rag.assert_not_called()
+                args = feishu.return_value.reply.call_args.args
+                self.assertEqual(args[:2], ('om_reply', 'om_reply'))
+                self.assertIn(expected, args[2])
+        enabled.enqueue.assert_not_called()
+        different_group.enqueue.assert_not_called()
+
     def test_answer_cites_only_context_and_skips_model_for_empty_context(self):
         first, second = doc("A", "短文档"), doc("B", "其他内容" * 100)
         retriever = NS(ainvoke=AsyncMock(return_value=[first, second, first]))

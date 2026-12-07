@@ -29,3 +29,13 @@
 3. 查看新增、更新、移除、跳过摘要，按需用 `python check_knowledge.py` 检查本地索引，再运行 `启动机器人.bat`。如果索引与当前清单不匹配，Bot 拒绝启动。
 
 退出码 `0` 表示成功，`2` 表示已发布但有文档跳过，`1` 表示未发布。单篇读取失败时，其旧正文不会纳入新版本；全局故障时保留上次版本。若这次更新目的是删除或撤回文档，构建失败后先不要启动 Bot；应确认新索引发布成功。若需清空知识库，显式保存 `{"urls": []}` 并构建。不要同时运行多个构建进程，也不要在 Bot 运行时构建。
+
+## 任务检查白名单
+
+被 `@` 的负责人或指定维护者可以直接回复飞书里的 TaskTool「任务检查告警」原卡片：「帮我加白名单」或「帮我去除白名单」，指令前可 `@` 本机器人。原告警有多条规则时，两种卡片都可勾选一条或多条规则，再点「确认加入」或「确认去除」一次提交。也可直接指定一条规则，如「帮我去除白名单 NoSavepointStepInterval」。Bot 只处理原告警里的这一个任务和选中的规则，跳过无需改动的记录，不会去除全规则白名单，并把结果汇总回复原告警。批量操作逐条写入，遇到错误时停止，已确认的写入保留。成功同步在线表后，TaskTool 才会使用更新后的白名单。
+
+1. 在 `.env` 设置在线表的 `CHECK_WHITELIST_WIKI_URL` 和「白名单」子表的 `CHECK_WHITELIST_SHEET_ID`，重启 Bot。直接复用 `ALLOWED_CHAT_IDS`；不再需要单独的开关或共享密钥。代办人可选填 `CHECK_WHITELIST_MAINTAINER_OPEN_IDS`。
+2. RAGRobot 和 TaskTool 推送使用同一个飞书应用。应用需要能读取原告警、发送回复并编辑目标表。Bot 只识别本应用在同群发送的标准原卡，并对照本机已有 TaskTool 规则及负责人映射核验；转发、普通问答、纯文本告警回退或仅 @ 兜底通知人的告警不写表。不需要改 Jenkins 或重发旧卡。TaskTool 若不在默认 SilverDev 路径，可填 `CHECK_WHITELIST_TASKTOOL_SCRIPT_DIR` 指向其 `TaskDataCheck/Script` 目录。
+3. 如需点选确认，在飞书开发者后台「事件与回调 → 回调配置」用长连接订阅并发布 `card.action.trigger`。若群只订阅了 `@` 机器人的消息，回复时需 `@` Bot。先在测试群和表副本验证真实卡片读取、加入/去除和人员引用写入。
+
+`CHECK_WHITELIST_DB` 默认是 `local_state/check_whitelist.sqlite3`，包含审计、去重和故障恢复状态，以及去除前的单条记录，不要提交或在运行时删除。每个目标表只启动一个写入实例；维护者需要手动修改这个工作表或其结构时，先停 Bot 写入。遇到未确认的写入不会自动重试。停 Bot 后运行 `python -m document_actions.check_whitelist` 查看暂停记录，对照目标行修复并确认表格，再执行 `python -m document_actions.check_whitelist --release-after-repair <暂停记录中的ID>` 并重启。释放不会重放失败操作；如仍需处理，请在表格修复后发一条新回复。

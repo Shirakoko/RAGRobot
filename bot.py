@@ -17,6 +17,7 @@ import lark_oapi as lark
 from lark_oapi.api.im.v1 import CreateMessageRequest, CreateMessageRequestBody, GetMessageRequest
 
 import config
+from document_actions import check_whitelist
 from rag.feishu import load_sources, sources_digest
 from rag.pipeline import rag_answer, user_turn
 from rag.retriever import build_retriever
@@ -112,7 +113,7 @@ def _fetch_message_text(message_id: str) -> str:
     parts = []
     for item in response.data.items:
         body = item.body.content if item.body else ""
-        text = _text_from_content(item.msg_type, body)
+        text = check_whitelist.without_credentials(_text_from_content(item.msg_type, body))
         if text and text not in parts:
             parts.append(text)
         elif not text:
@@ -191,23 +192,13 @@ def _handle_text_message(chat_id: str, sender_id: str, user_text: str, retriever
 
 # ── 事件处理器 ──────────────────────────────────────────────
 
-def do_p2_im_message_receive_v1(data: lark.im.v1.P2ImMessageReceiveV1, retriever) -> None:
+def do_p2_im_message_receive_v1(data: lark.im.v1.P2ImMessageReceiveV1, retriever, whitelist=None, bot_open_id=None) -> None:
     try:
         message = data.event.message
         chat_id = message.chat_id
         if message.chat_type != "group" or chat_id not in config.ALLOWED_CHAT_IDS:
             return
         msg_id = message.message_id
-
-        # 去重
-        if msg_id in _processed_ids:
-            lark.logger.info(f"重复消息已忽略: {msg_id}")
-            return
-        _processed_ids.add(msg_id)
-        if len(_processed_ids) > 2000:
-            oldest = list(_processed_ids)[:1000]
-            for oid in oldest:
-                _processed_ids.discard(oid)
 
         # 过滤启动前积压消息
         msg_time = int(message.create_time) // 1000
@@ -220,9 +211,23 @@ def do_p2_im_message_receive_v1(data: lark.im.v1.P2ImMessageReceiveV1, retriever
             lark.logger.info(f"非文本消息已跳过: {message.message_type}")
             return
 
-        # 解析文本，去掉 @机器人 占位符
+        # Document writes have their own durable deduplication and never enter RAG.
         content = json.loads(message.content)
-        user_text = re.sub(r"@_user_\d+\s*", "", content.get("text", "")).strip()
+        raw_text = content.get("text", "")
+        if check_whitelist.route_message(message, data.event.sender, raw_text, workflow=whitelist,
+                                         client=_client, app_id=config.APP_ID, bot_open_id=bot_open_id):
+            return
+
+        if msg_id in _processed_ids:
+            lark.logger.info(f"重复消息已忽略: {msg_id}")
+            return
+        _processed_ids.add(msg_id)
+        if len(_processed_ids) > 2000:
+            for oid in list(_processed_ids)[:1000]:
+                _processed_ids.discard(oid)
+
+        # 普通问答沿用 @ 占位符清理。
+        user_text = check_whitelist.without_credentials(re.sub(r"@_user_\d+\s*", "", raw_text)).strip()
         if not user_text:
             return
 
@@ -289,10 +294,30 @@ def main() -> int:
     print(f"白名单   : {len(config.ALLOWED_CHAT_IDS)} 个群")
     print(f"飞书知识库: {len(snapshot.sources)} 个来源，{snapshot.count} 个分块")
 
+    whitelist = None
+    try:
+        settings = check_whitelist.Settings.from_env(config.BASE_DIR, config.ALLOWED_CHAT_IDS)
+        if settings is not None:
+            whitelist = check_whitelist.Workflow.connect(settings, config.APP_ID, config.APP_SECRET)
+    except Exception as exc:
+        detail = str(exc) if type(exc) is ValueError and str(exc).startswith(("CHECK_", "TASK_CHECK_", "请配置")) else type(exc).__name__
+        lark.logger.error(f"任务检查白名单未启用: {detail}")
+
+    bot_open_id = None
+    if whitelist is not None:
+        try:
+            bot_open_id = whitelist.messages.bot_open_id()
+        except Exception as exc:
+            lark.logger.warning(f"未能获取机器人身份，白名单指令可不带 @ 使用: {type(exc).__name__}")
+        print(f"任务检查白名单: 已启用（{len(settings.chats)} 个群）")
+    else:
+        print("任务检查白名单: 未启用")
+
     # 注册事件处理器
     event_handler = (
         lark.EventDispatcherHandler.builder("", "")
-        .register_p2_im_message_receive_v1(lambda data: do_p2_im_message_receive_v1(data, retriever))
+        .register_p2_im_message_receive_v1(lambda data: do_p2_im_message_receive_v1(data, retriever, whitelist, bot_open_id))
+        .register_p2_card_action_trigger(lambda data: check_whitelist.handle_card_action(data, whitelist))
         .build()
     )
 
@@ -305,7 +330,13 @@ def main() -> int:
         log_level=lark.LogLevel.INFO,
     )
     print("机器人已启动，等待消息...\n")
-    ws_client.start()
+    if whitelist is not None:
+        whitelist.start()
+    try:
+        ws_client.start()
+    finally:
+        if whitelist is not None:
+            whitelist.close()
     return 0
 
 
