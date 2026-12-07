@@ -1,15 +1,17 @@
 import os
+from pathlib import Path
+
 from dotenv import load_dotenv
 
 load_dotenv()
 
 # 飞书
-APP_ID = os.environ["APP_ID"]
-APP_SECRET = os.environ["APP_SECRET"]
+APP_ID = os.getenv("APP_ID", "")
+APP_SECRET = os.getenv("APP_SECRET", "")
 ENCRYPT_KEY = os.getenv("ENCRYPT_KEY", "")
 
 # LLM
-DEEPSEEK_API_KEY = os.environ["DEEPSEEK_API_KEY"]
+DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
 DEEPSEEK_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-v4-flash")
 DEEPSEEK_BASE_URL = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
 
@@ -36,8 +38,6 @@ ALLOWED_CHAT_IDS: set[str] = set(
 )
 
 # 路径
-import pathlib
-BASE_DIR = pathlib.Path(__file__).parent
-KNOWLEDGE_DIR = BASE_DIR / "knowledge"
-CHROMA_DIR = BASE_DIR / "chroma_db"
-DOC_LINK_MAP_FILE = BASE_DIR / "doc_link_map.json"
+BASE_DIR = Path(__file__).parent
+FEISHU_SOURCES_FILE = BASE_DIR / "feishu_sources.json"
+FEISHU_INDEX_DIR = BASE_DIR / "chroma_db" / "feishu"

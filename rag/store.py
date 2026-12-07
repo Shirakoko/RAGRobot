@@ -1,57 +1,207 @@
-"""
-Chroma 向量库读写。
-"""
-from functools import lru_cache
-from pathlib import Path
+"""Local Feishu-only Chroma snapshots; publish by atomically replacing the pointer."""
 
-from langchain_chroma import Chroma
+import hashlib
+import json
+import os
+import re
+import tempfile
+import warnings
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Iterator
+from uuid import uuid4
+
+import chromadb
 from langchain_core.documents import Document
 
-import config
-from rag.embedder import get_embeddings
+from rag.splitter import split_documents
 
-COLLECTION_NAME = "knowledge_raw"
-
-
-@lru_cache(maxsize=1)
-def get_vectorstore() -> Chroma:
-    """返回持久化的 Chroma 实例（懒加载，进程内单例）。"""
-    config.CHROMA_DIR.mkdir(parents=True, exist_ok=True)
-    return Chroma(
-        collection_name=COLLECTION_NAME,
-        embedding_function=get_embeddings(),
-        persist_directory=str(config.CHROMA_DIR),
-    )
+FORMAT_VERSION = 1  # Bump when splitting or embedding preparation changes.
+COLLECTION = re.compile(r"knowledge_feishu_[a-f0-9]{32}")
+BATCH_SIZE = 128
 
 
-def upsert_documents(chunks: list[Document]) -> None:
-    """向 Chroma 中增量写入 chunks（按 source+内容 hash 做 id 去重）。"""
-    import hashlib
+@dataclass(frozen=True)
+class SourceState:
+    digest: str
+    url: str
+    chunks: int
 
-    vs = get_vectorstore()
-    ids = [
-        hashlib.md5(
-            f"{c.metadata.get('source','')}::{c.page_content}".encode()
-        ).hexdigest()
-        for c in chunks
+
+@dataclass(frozen=True)
+class Snapshot:
+    version: int
+    collection: str
+    sources_digest: str
+    embedding_model: str
+    sources: dict[str, SourceState]
+
+    @property
+    def count(self) -> int:
+        return sum(source.chunks for source in self.sources.values())
+
+
+class SnapshotStore:
+    def __init__(self, directory: Path):
+        self.directory = directory
+        self.pointer = directory / "active.json"
+        self._client = None
+
+    @property
+    def client(self):
+        if self._client is None:
+            self._client = chromadb.PersistentClient(path=str(self.directory))
+        return self._client
+
+    def active(self) -> Snapshot | None:
+        try:
+            raw = json.loads(self.pointer.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None
+        try:
+            raw["sources"] = {key: SourceState(**value) for key, value in raw["sources"].items()}
+            snapshot = Snapshot(**raw)
+            if not COLLECTION.fullmatch(snapshot.collection) or any(
+                type(state.chunks) is not int or state.chunks <= 0 for state in snapshot.sources.values()
+            ):
+                raise ValueError
+        except (TypeError, AttributeError, KeyError, ValueError) as exc:
+            raise ValueError("本地飞书索引状态无效，请检查 active.json。") from exc
+        return snapshot
+
+    def open_active(self, sources_digest: str, embedding_model: str) -> tuple[Snapshot, Any]:
+        snapshot = self.active()
+        if (
+            snapshot is None or snapshot.version != FORMAT_VERSION
+            or snapshot.sources_digest != sources_digest or snapshot.embedding_model != embedding_model
+        ):
+            raise ValueError("没有与当前飞书链接清单和模型匹配的索引，请先运行构建知识库脚本。")
+        collection = self.open(snapshot)
+        if collection.count() != snapshot.count:
+            raise ValueError("已发布的飞书索引记录数与清单不匹配，请重新构建。")
+        return snapshot, collection
+
+    def open(self, snapshot: Snapshot):
+        return self.client.get_collection(snapshot.collection, embedding_function=None)
+
+    def publish(self, snapshot: Snapshot) -> None:
+        fd, name = tempfile.mkstemp(dir=self.directory, suffix=".tmp", prefix="active-")
+        temp = Path(name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as out:
+                json.dump(asdict(snapshot), out, ensure_ascii=False, indent=2)
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(temp, self.pointer)
+        finally:
+            temp.unlink(missing_ok=True)
+
+    def drop(self, collection: str) -> None:
+        try:
+            self.client.delete_collection(collection)
+        except Exception as exc:
+            warnings.warn(f"无法清理未使用的索引 {collection} ({type(exc).__name__})", stacklevel=2)
+
+    def prune(self, active: str) -> None:
+        # This directory is dedicated to Feishu; never touch the legacy local database.
+        try:
+            for item in self.client.list_collections():
+                name = item if isinstance(item, str) else item.name
+                if name != active and COLLECTION.fullmatch(name):
+                    self.drop(name)
+        except Exception as exc:
+            warnings.warn(f"无法列出待清理的索引 ({type(exc).__name__})", stacklevel=2)
+
+
+def _records(collection, *, include: list[str], where: dict | None = None) -> Iterator[dict]:
+    offset = 0
+    while True:
+        result = collection.get(include=include, where=where, limit=BATCH_SIZE, offset=offset)
+        if not result["ids"]:
+            return
+        yield result
+        offset += len(result["ids"])
+
+
+def read_chunks(collection) -> list[Document]:
+    return [
+        Document(id=chunk_id, page_content=text, metadata=meta)
+        for result in _records(collection, include=["documents", "metadatas"])
+        for chunk_id, text, meta in zip(result["ids"], result["documents"], result["metadatas"])
     ]
-    vs.add_documents(chunks, ids=ids)
 
 
-def delete_by_source(source: str) -> None:
-    """删除指定 source 的所有 chunk（用于文件更新前清理旧数据）。"""
-    vs = get_vectorstore()
-    vs.delete(where={"source": source})
+def _copy_source(target, original, source: str, url: str, expected: int) -> None:
+    count = 0
+    for result in _records(original, include=["documents", "metadatas", "embeddings"], where={"source": source}):
+        target.upsert(
+            ids=result["ids"], documents=result["documents"], embeddings=result["embeddings"],
+            metadatas=[{**meta, "url": url} for meta in result["metadatas"]],
+        )
+        count += len(result["ids"])
+    if count != expected:
+        raise ValueError("已有索引的文档记录不完整；请用 --force 重建。")
 
 
-def get_all_sources() -> set[str]:
-    """返回向量库中所有已有的 source 集合。"""
-    vs = get_vectorstore()
-    col = vs._collection
-    result = col.get(include=["metadatas"])
-    return {m.get("source", "") for m in result["metadatas"]}
+def _insert_source(target, doc: Document, embed_documents) -> int:
+    chunks = split_documents([doc])
+    source = doc.metadata["source"]
+    for offset in range(0, len(chunks), BATCH_SIZE):
+        batch = chunks[offset:offset + BATCH_SIZE]
+        texts = [chunk.page_content for chunk in batch]
+        target.upsert(
+            ids=[f"{source}:{i}" for i in range(offset, offset + len(batch))],
+            documents=texts, embeddings=embed_documents(texts),
+            metadatas=[chunk.metadata for chunk in batch],
+        )
+    return len(chunks)
 
 
-def collection_count() -> int:
-    vs = get_vectorstore()
-    return vs._collection.count()
+def build_snapshot(
+    store: SnapshotStore, documents: list[Document], sources_digest: str, embedding_model: str,
+    embed_documents, *, force: bool = False,
+) -> tuple[Snapshot, dict[str, int]]:
+    previous = store.active()
+    reusable = bool(previous and not force and previous.version == FORMAT_VERSION
+                    and previous.embedding_model == embedding_model)
+    old = previous.sources if previous else {}
+    incoming = {doc.metadata["source"]: doc for doc in documents}
+    digests = {source: hashlib.sha256(doc.page_content.encode()).hexdigest() for source, doc in incoming.items()}
+    stats = {"新增": len(incoming.keys() - old.keys()), "更新": 0,
+             "移除": len(old.keys() - incoming.keys()), "复用向量": 0}
+    matches = {source for source in incoming
+               if reusable and source in old and old[source].digest == digests[source]}
+    stats["更新"] = sum(source not in matches or old[source].url != incoming[source].metadata["url"]
+                      for source in old.keys() & incoming.keys())
+    stats["复用向量"] = len(matches)
+
+    if previous and reusable and previous.sources_digest == sources_digest and not any(
+        stats[key] for key in ("新增", "更新", "移除")
+    ) and store.open(previous).count() == previous.count:
+        store.prune(previous.collection)
+        return previous, stats
+
+    name = f"knowledge_feishu_{uuid4().hex}"
+    target = store.client.create_collection(name, embedding_function=None)
+    try:
+        original = store.open(previous) if matches else None
+        states: dict[str, SourceState] = {}
+        for source, doc in incoming.items():
+            url = doc.metadata["url"]
+            if source in matches:
+                count = old[source].chunks
+                _copy_source(target, original, source, url, count)
+            else:
+                count = _insert_source(target, doc, embed_documents)
+            if not count:
+                raise ValueError("非空文档未生成任何分块，未发布索引。")
+            states[source] = SourceState(digests[source], url, count)
+        snapshot = Snapshot(FORMAT_VERSION, name, sources_digest, embedding_model, states)
+        if target.count() != snapshot.count:
+            raise ValueError("新索引记录数校验失败，未发布索引。")
+        store.publish(snapshot)
+    except Exception:
+        store.drop(name)
+        raise
+    store.prune(name)
+    return snapshot, stats

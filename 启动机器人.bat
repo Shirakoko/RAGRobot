@@ -14,4 +14,6 @@ if not exist ".venv\Scripts\python.exe" (
 
 call .venv\Scripts\activate.bat
 python bot.py
+set "RAG_BOT_EXIT=%ERRORLEVEL%"
 pause
+exit /b %RAG_BOT_EXIT%

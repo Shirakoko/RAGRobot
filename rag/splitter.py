@@ -37,17 +37,14 @@ def split_documents(docs: list[Document]) -> list[Document]:
         if source.endswith(".md") or source.endswith(".txt"):
             try:
                 header_chunks = _header_splitter.split_text(doc.page_content)
-                # header_splitter 返回的是 Document，继承父文档的 source
                 for hc in header_chunks:
-                    hc.metadata["source"] = source
+                    hc.metadata = {**hc.metadata, **doc.metadata}
                 sub = _char_splitter.split_documents(header_chunks)
             except Exception:
                 sub = _char_splitter.split_documents([doc])
         else:
             sub = _char_splitter.split_documents([doc])
 
-        for c in sub:
-            c.metadata["source"] = source
         chunks.extend(sub)
 
     return chunks

@@ -2,6 +2,7 @@
 .env
 .env.local
 .env.*.local
+feishu_sources.json
 
 # Python
 __pycache__/

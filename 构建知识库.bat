@@ -23,10 +23,16 @@ call .venv\Scripts\activate.bat
 
 echo 安装/更新依赖...
 pip install -r requirements.txt -q
+if errorlevel 1 (
+    pause
+    exit /b 1
+)
 
 echo.
 echo 构建知识库...
 python build_knowledge.py %*
+set "RAG_BUILD_EXIT=%ERRORLEVEL%"
 
 echo.
 pause
+exit /b %RAG_BUILD_EXIT%

@@ -16,10 +16,10 @@ import lark_oapi as lark
 from lark_oapi.api.im.v1 import CreateMessageRequest, CreateMessageRequestBody
 
 import config
-from rag.loader import load_documents
+from rag.feishu import load_sources, sources_digest
 from rag.pipeline import rag_answer
-from rag.retriever import get_retriever
-from rag.store import collection_count
+from rag.retriever import build_retriever
+from rag.store import SnapshotStore
 from utils.conversation import append_history, clear_history, get_history
 from utils.markdown_to_lark import markdown_to_lark
 
@@ -28,14 +28,6 @@ from utils.markdown_to_lark import markdown_to_lark
 
 _processed_ids: set[str] = set()
 _BOT_START_TIME = int(time.time())
-_all_docs = None
-
-
-def _get_all_docs():
-    global _all_docs
-    if _all_docs is None and config.USE_HYBRID:
-        _all_docs = load_documents(config.KNOWLEDGE_DIR)
-    return _all_docs
 
 
 # ── 飞书客户端（用于发送消息） ──────────────────────────────────
@@ -62,7 +54,7 @@ def _send_message_sync(chat_id: str, lark_content: list) -> None:
         lark.logger.error(f"发送消息失败 code={resp.code} msg={resp.msg}")
 
 
-def _handle_text_message(chat_id: str, sender_id: str, user_text: str) -> None:
+def _handle_text_message(chat_id: str, sender_id: str, user_text: str, retriever) -> None:
     """/reset 处理 + RAG 回答（在同步回调中用 asyncio.run 调用异步 RAG）。"""
     if user_text.strip() == "/reset":
         clear_history(chat_id, sender_id)
@@ -70,28 +62,30 @@ def _handle_text_message(chat_id: str, sender_id: str, user_text: str) -> None:
         return
 
     history = get_history(chat_id, sender_id)
-    lark.logger.info(f"用户: {user_text!r} | 历史轮次: {len(history) // 2}")
+    lark.logger.info(f"处理知识库问题 | 历史轮次: {len(history) // 2}")
 
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(
                 asyncio.run,
-                rag_answer(user_text, history, all_docs=_get_all_docs()),
+                rag_answer(user_text, history, retriever),
             )
             reply = future.result()
     except Exception as e:
-        lark.logger.error(f"RAG 出错: {e}", exc_info=True)
+        lark.logger.error(f"RAG 出错: {type(e).__name__}")
         reply = "抱歉，处理您的请求时出现了问题，请稍后再试。"
     append_history(chat_id, sender_id, user_text, reply)
-    lark.logger.info(f"回复: {reply[:80]}...")
     _send_message_sync(chat_id, markdown_to_lark(reply))
 
 
 # ── 事件处理器 ──────────────────────────────────────────────
 
-def do_p2_im_message_receive_v1(data: lark.im.v1.P2ImMessageReceiveV1) -> None:
+def do_p2_im_message_receive_v1(data: lark.im.v1.P2ImMessageReceiveV1, retriever) -> None:
     try:
         message = data.event.message
+        chat_id = message.chat_id
+        if message.chat_type != "group" or chat_id not in config.ALLOWED_CHAT_IDS:
+            return
         msg_id = message.message_id
 
         # 去重
@@ -115,12 +109,6 @@ def do_p2_im_message_receive_v1(data: lark.im.v1.P2ImMessageReceiveV1) -> None:
             lark.logger.info(f"非文本消息已跳过: {message.message_type}")
             return
 
-        # 群聊白名单
-        chat_id = message.chat_id
-        if config.ALLOWED_CHAT_IDS and chat_id not in config.ALLOWED_CHAT_IDS:
-            lark.logger.info(f"chat_id={chat_id} 不在白名单，已忽略")
-            return
-
         # 解析文本，去掉 @机器人 占位符
         content = json.loads(message.content)
         user_text = re.sub(r"@_user_\d+\s*", "", content.get("text", "")).strip()
@@ -135,16 +123,32 @@ def do_p2_im_message_receive_v1(data: lark.im.v1.P2ImMessageReceiveV1) -> None:
                 or "unknown"
             )
 
-        lark.logger.info(f"[消息] chat={chat_id} sender={sender_id} text={user_text!r}")
-        _handle_text_message(chat_id, sender_id, user_text)
+        _handle_text_message(chat_id, sender_id, user_text, retriever)
 
     except Exception as e:
-        lark.logger.error(f"处理消息异常: {e}", exc_info=True)
+        lark.logger.error(f"处理消息异常: {type(e).__name__}")
 
 
 # ── 启动 ─────────────────────────────────────────────────────
 
-def main() -> None:
+def main() -> int:
+    if not config.ALLOWED_CHAT_IDS:
+        print("[启动失败] 请先在 .env 的 ALLOWED_CHAT_IDS 配置允许使用 Bot 的飞书群。", file=sys.stderr)
+        return 1
+    if not config.APP_ID or not config.APP_SECRET or not config.DEEPSEEK_API_KEY:
+        print("[启动失败] 请检查 .env 中的飞书应用凭证和 DeepSeek API Key。", file=sys.stderr)
+        return 1
+    try:
+        links = load_sources(config.FEISHU_SOURCES_FILE)
+        snapshot, collection = SnapshotStore(config.FEISHU_INDEX_DIR).open_active(
+            sources_digest(links), config.EMBEDDING_MODEL,
+        )
+        retriever = build_retriever(collection, snapshot.count)
+    except Exception as exc:
+        detail = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+        print(f"[启动失败] 无法读取飞书知识库：{detail}", file=sys.stderr)
+        return 1
+
     print("=" * 50)
     print("飞书 RAG 机器人 · Python + LangChain")
     print("=" * 50)
@@ -152,25 +156,13 @@ def main() -> None:
     print(f"LLM      : {config.DEEPSEEK_MODEL}")
     print(f"Embedding: {config.EMBEDDING_MODEL}")
     print(f"混合检索 : {'开启' if config.USE_HYBRID else '关闭'}")
-    if config.ALLOWED_CHAT_IDS:
-        print(f"白名单   : {len(config.ALLOWED_CHAT_IDS)} 个群")
-
-    try:
-        cnt = collection_count()
-        status = f"{cnt} 条向量记录" if cnt > 0 else "空（请先运行 build_knowledge.py）"
-    except Exception:
-        status = "未构建（请先运行 build_knowledge.py）"
-    print(f"知识库   : {status}")
-
-    # 预热检索器（加载 bge 模型）
-    print("\n预热检索器（首次加载 bge 模型需要几秒）...")
-    docs = _get_all_docs()
-    get_retriever(docs)
+    print(f"白名单   : {len(config.ALLOWED_CHAT_IDS)} 个群")
+    print(f"飞书知识库: {len(snapshot.sources)} 篇文档，{snapshot.count} 个分块")
 
     # 注册事件处理器
     event_handler = (
         lark.EventDispatcherHandler.builder("", "")
-        .register_p2_im_message_receive_v1(do_p2_im_message_receive_v1)
+        .register_p2_im_message_receive_v1(lambda data: do_p2_im_message_receive_v1(data, retriever))
         .build()
     )
 
@@ -184,7 +176,8 @@ def main() -> None:
     )
     print("机器人已启动，等待消息...\n")
     ws_client.start()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
