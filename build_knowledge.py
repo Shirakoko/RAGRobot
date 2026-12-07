@@ -11,18 +11,21 @@ from rag.store import SnapshotStore, build_snapshot
 
 def sync_documents(links, api):
     documents = {}
+    seen = set()
     issues: list[tuple[int, FeishuError]] = []
     readable = 0
     for index, link in enumerate(links, 1):
         try:
-            doc_id = api.resolve(link)
-            if doc_id in documents:
+            resource = api.resolve(link)
+            if resource in seen:
                 continue
-            document = api.fetch(doc_id, link)
-            documents[doc_id] = document
+            fetched = api.fetch(resource, link)
+            seen.add(resource)
             readable += 1
-            if not document.page_content.strip():
-                issues.append((index, FeishuError("文档无可索引的正文，已跳过。")))
+            if not fetched:
+                issues.append((index, FeishuError("来源没有可索引的内容，已跳过。")))
+            for document in fetched:
+                documents.setdefault(document.metadata["source"], document)
         except FeishuError as exc:
             if exc.fatal:
                 raise FeishuError(f"清单第 {index} 项：{exc}", fatal=True) from None
@@ -31,7 +34,7 @@ def sync_documents(links, api):
         print(f"[跳过] 清单第 {index} 项：{issue}", file=sys.stderr)
     if not readable and any(issue.transient for _, issue in issues):
         raise FeishuError("有临时读取失败，且没有成功读取任何文档；请重试。", fatal=True)
-    return [doc for doc in documents.values() if doc.page_content.strip()], len(issues)
+    return list(documents.values()), len(issues)
 
 
 def run(force: bool) -> int:
@@ -54,7 +57,7 @@ def run(force: bool) -> int:
         print(f"[构建失败] 未发布新索引。请检查本地向量库与模型 ({type(exc).__name__})。", file=sys.stderr)
         return 1
     counts = "，".join(f"{name} {count}" for name, count in stats.items())
-    print(f"{counts}，跳过 {failed}；已发布 {len(snapshot.sources)} 篇文档、{snapshot.count} 个分块。")
+    print(f"{counts}，跳过 {failed}；已发布 {len(snapshot.sources)} 个来源（文档或工作表）、{snapshot.count} 个分块。")
     print("请重启机器人使本次同步生效。")
     return 2 if failed else 0
 

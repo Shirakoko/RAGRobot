@@ -15,7 +15,7 @@ def main() -> int:
         detail = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
         print(f"[检查失败] {detail}", file=sys.stderr)
         return 1
-    print(f"飞书知识库：{len(links)} 个链接，{len(snapshot.sources)} 篇已索引文档，{snapshot.count} 个分块。")
+    print(f"飞书知识库：{len(links)} 个链接，{len(snapshot.sources)} 个已索引来源，{snapshot.count} 个分块。")
     if not config.ALLOWED_CHAT_IDS:
         print("[提示] 尚未配置 ALLOWED_CHAT_IDS，机器人不会启动。")
     return 0

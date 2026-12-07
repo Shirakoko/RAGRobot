@@ -1,4 +1,4 @@
-"""Read explicitly listed Feishu Docx documents through the app's tenant token."""
+"""Read explicitly listed Feishu Docs and Sheets with an app tenant token."""
 
 import hashlib
 import json
@@ -7,13 +7,16 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import lark_oapi as lark
 from langchain_core.documents import Document
 from lark_oapi.api.docx.v1 import GetDocumentRequest, ListDocumentBlockRequest
+from lark_oapi.api.sheets.v3 import GetSpreadsheetRequest, QuerySpreadsheetSheetRequest
 from lark_oapi.api.wiki.v2 import GetNodeSpaceRequest
+from lark_oapi.core.enum import AccessTokenType, HttpMethod
 from lark_oapi.core.exception import ObtainAccessTokenException
+from lark_oapi.core.model import BaseRequest
 from requests import RequestException
 
 
@@ -22,6 +25,14 @@ class SourceLink:
     url: str
     kind: str
     token: str
+    sheet_id: str | None = None
+
+
+@dataclass(frozen=True)
+class ResourceRef:
+    kind: str
+    token: str
+    sheet_id: str | None = None
 
 
 class FeishuError(RuntimeError):
@@ -48,14 +59,20 @@ def load_sources(path: Path) -> list[SourceLink]:
             host = parts.netloc.lower()
             if parts.scheme != "https" or not re.fullmatch(r"(?:[a-z0-9-]+\.)*feishu\.cn", host):
                 raise ValueError
-            match = re.fullmatch(r"/(docx|wiki)/([A-Za-z0-9_-]+)/?", parts.path)
+            match = re.fullmatch(r"/(docx|wiki|sheets)/([A-Za-z0-9_-]+)/?", parts.path)
             if not match:
                 raise ValueError
+            kind, token = match.groups()
+            selections = parse_qs(parts.query, keep_blank_values=True).get("sheet", []) if kind != "docx" else []
+            if selections and (len(selections) != 1 or not re.fullmatch(r"[A-Za-z0-9_-]+", selections[0])):
+                raise ValueError
         except ValueError:
-            raise ValueError(f"{path.name} 第 {index} 项不是有效的飞书 /docx/ 或 /wiki/ HTTPS 链接。") from None
-        kind, token = match.groups()
+            raise ValueError(f"{path.name} 第 {index} 项不是有效的飞书 /docx/、/wiki/ 或 /sheets/ HTTPS 链接。") from None
+        sheet_id = selections[0] if selections else None
         url = f"https://{host}/{kind}/{token}"
-        sources.setdefault(url, SourceLink(url, kind, token))
+        if sheet_id:
+            url += f"?sheet={sheet_id}"
+        sources.setdefault(url, SourceLink(url, kind, token, sheet_id))
     return list(sources.values())
 
 
@@ -76,12 +93,15 @@ class FeishuDocs:
                    .app_secret(app_secret).timeout(15).log_level(lark.LogLevel.WARNING).build())
 
     @staticmethod
-    def _request(operation: str, call: Callable, request: Any) -> Any:
+    def _request(operation: str, call: Callable, request: Any, *, decode=None) -> Any:
         for attempt in range(3):
             try:
                 response = call(request)
-                if response.success() and response.data is not None:
-                    return response.data
+                if response.success():
+                    data = decode(response) if decode else response.data
+                    if data is not None:
+                        return data
+                    raise ValueError("响应缺少 data")
                 code = response.code
                 status = getattr(response.raw, "status_code", None)
                 message = f"{operation}失败 (HTTP {status or '未知'}, Feishu {code})"
@@ -101,17 +121,25 @@ class FeishuDocs:
                 raise error
             time.sleep(2 ** attempt)
 
-    def resolve(self, link: SourceLink) -> str:
-        if link.kind == "docx":
-            return link.token
+    def resolve(self, link: SourceLink) -> ResourceRef:
+        if link.kind != "wiki":
+            return ResourceRef(link.kind, link.token, link.sheet_id)
         request = GetNodeSpaceRequest.builder().token(link.token).build()
         data = self._request("解析 Wiki 节点", self.client.wiki.v2.space.get_node, request)
         node = data.node
-        if node is None or node.obj_type != "docx" or not node.obj_token:
-            raise FeishuError("该 Wiki 节点不是受支持的普通 Docx 文档。")
-        return node.obj_token
+        if node is None or node.obj_type not in {"docx", "sheet"} or not node.obj_token:
+            raise FeishuError("该 Wiki 节点不是受支持的普通文档或电子表格。")
+        if node.obj_type == "docx" and link.sheet_id:
+            raise FeishuError("链接指定了工作表，但该 Wiki 节点是普通文档。")
+        return ResourceRef("sheets" if node.obj_type == "sheet" else "docx", node.obj_token, link.sheet_id)
 
-    def fetch(self, document_id: str, link: SourceLink) -> Document:
+    def fetch(self, resource: ResourceRef, link: SourceLink) -> list[Document]:
+        if resource.kind == "sheets":
+            return self._fetch_spreadsheet(resource, link)
+        document = self._fetch_docx(resource.token, link)
+        return [document] if document.page_content.strip() else []
+
+    def _fetch_docx(self, document_id: str, link: SourceLink) -> Document:
         request = GetDocumentRequest.builder().document_id(document_id).build()
         document = self._request("读取文档信息", self.client.docx.v1.document.get, request).document
         if document is None:
@@ -139,6 +167,124 @@ class FeishuDocs:
             page_content=f"# {title}\n\n{content}" if content else "",
             metadata={"source": f"feishu/docx/{document_id}.md", "url": link.url, "title": title},
         )
+
+    def _fetch_spreadsheet(self, resource: ResourceRef, link: SourceLink) -> list[Document]:
+        token = resource.token
+        sheets_api = self.client.sheets.v3
+        info_request = GetSpreadsheetRequest.builder().spreadsheet_token(token).build()
+        spreadsheet = self._request("读取电子表格信息", sheets_api.spreadsheet.get, info_request).spreadsheet
+        if spreadsheet is None:
+            raise FeishuError("飞书未返回电子表格信息。", transient=True)
+        title = _one_line(spreadsheet.title or "飞书电子表格") or "飞书电子表格"
+        tabs_request = QuerySpreadsheetSheetRequest.builder().spreadsheet_token(token).build()
+        tabs = self._request("查询电子表格工作表", sheets_api.spreadsheet_sheet.query, tabs_request).sheets
+        if tabs is None:
+            raise FeishuError("飞书未返回工作表列表。", transient=True)
+        if resource.sheet_id:
+            tabs = [tab for tab in tabs if tab.sheet_id == resource.sheet_id]
+        # Avoid adding hidden tabs or tabs that are not ordinary grids (e.g. embedded views).
+        tabs = [tab for tab in tabs if not tab.hidden and tab.resource_type in {None, "sheet"}]
+        if resource.sheet_id and not tabs:
+            raise FeishuError("链接指定的工作表不存在、已隐藏或不是普通工作表。")
+
+        result = []
+        for tab in tabs:
+            if not tab.sheet_id or not re.fullmatch(r"[A-Za-z0-9_-]+", tab.sheet_id) or tab.grid_properties is None:
+                raise FeishuError("飞书返回的工作表元数据不完整。", transient=True)
+            rows, columns = tab.grid_properties.row_count, tab.grid_properties.column_count
+            if type(rows) is not int or type(columns) is not int or rows < 0 or columns < 0:
+                raise FeishuError("飞书返回了无效的工作表尺寸。", transient=True)
+            records = self._read_sheet_rows(token, tab.sheet_id, rows, columns)
+            if not records:
+                continue
+            tab_title = _one_line(tab.title or "工作表") or "工作表"
+            label = f"{title} · {tab_title}"
+            result.append(Document(
+                page_content=f"# {label}\n\n{_render_sheet_rows(records)}",
+                metadata={"source": f"feishu/sheets/{token}/{tab.sheet_id}.md", "title": label,
+                          "url": f"{link.url.split('?', 1)[0]}?sheet={tab.sheet_id}"},
+            ))
+        return result
+
+    def _read_sheet_rows(self, token: str, sheet_id: str, rows: int, columns: int) -> dict[int, dict[int, str]]:
+        records: dict[int, dict[int, str]] = {}
+        for row in range(1, rows + 1, 200):
+            row_end = min(row + 199, rows)
+            for col in range(1, columns + 1, 50):
+                col_end = min(col + 49, columns)
+                cell_range = f"{sheet_id}!{_column_name(col)}{row}:{_column_name(col_end)}{row_end}"
+                # Sheets v2 values reads are not generated in the Python SDK.
+                request = (BaseRequest.builder().http_method(HttpMethod.GET)
+                           .uri("/open-apis/sheets/v2/spreadsheets/:spreadsheet_token/values/:range")
+                           .token_types({AccessTokenType.TENANT}).paths({"spreadsheet_token": token, "range": cell_range})
+                           .queries([("valueRenderOption", "FormattedValue")]).build())
+                values = self._request("读取工作表单元格", self.client.request, request, decode=_sheet_values)
+                if len(values) > row_end - row + 1 or any(len(line) > col_end - col + 1 for line in values):
+                    raise FeishuError("飞书返回的单元格超出请求范围。", transient=True)
+                for row_number, line in enumerate(values, row):
+                    for column, value in enumerate(line, col):
+                        text = _one_line(_cell_text(value))
+                        if text:
+                            records.setdefault(row_number, {})[column] = text
+        return records
+
+
+def _one_line(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _sheet_values(response) -> list:
+    body = json.loads(response.raw.content)
+    data = body.get("data") if isinstance(body, dict) else None
+    value_range = data.get("valueRange") if isinstance(data, dict) else None
+    if not isinstance(value_range, dict) or ("values" not in value_range and not value_range.get("range")):
+        raise ValueError("响应缺少 valueRange")
+    values = value_range.get("values")
+    if values is None:
+        return []
+    if not isinstance(values, list) or not all(isinstance(row, list) for row in values):
+        raise ValueError("单元格响应不是二维数组")
+    return values
+
+
+def _column_name(number: int) -> str:
+    name = ""
+    while number:
+        number, remainder = divmod(number - 1, 26)
+        name = chr(65 + remainder) + name
+    return name
+
+
+def _cell_text(value) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, bool):
+        return "TRUE" if value else "FALSE"
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, list):
+        return "".join(_cell_text(part) for part in value)
+    if isinstance(value, dict) and value.get("type") in {"text", "url"}:
+        text = value.get("text")
+        return text if isinstance(text, str) else ""
+    return ""
+
+
+def _render_sheet_rows(records: dict[int, dict[int, str]]) -> str:
+    header_number = min(records)
+    headers = records[header_number]
+    lines = []
+    for number, cells in sorted(records.items()):
+        fields = []
+        for column, text in sorted(cells.items()):
+            col_name = _column_name(column)
+            if number == header_number or column not in headers:
+                label = col_name
+            else:
+                label = f"{headers[column][:80]}（{col_name}）"
+            fields.append(f"{label}：{text}")
+        lines.append(f"第 {number} 行：" + "；".join(fields))
+    return "\n".join(lines)
 
 
 def _text(field: Any) -> str:

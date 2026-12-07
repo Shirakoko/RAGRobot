@@ -157,7 +157,7 @@ def main() -> int:
     print(f"Embedding: {config.EMBEDDING_MODEL}")
     print(f"混合检索 : {'开启' if config.USE_HYBRID else '关闭'}")
     print(f"白名单   : {len(config.ALLOWED_CHAT_IDS)} 个群")
-    print(f"飞书知识库: {len(snapshot.sources)} 篇文档，{snapshot.count} 个分块")
+    print(f"飞书知识库: {len(snapshot.sources)} 个来源，{snapshot.count} 个分块")
 
     # 注册事件处理器
     event_handler = (

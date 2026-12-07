@@ -10,18 +10,20 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from langchain_core.documents import Document
 from lark_oapi.api.docx.v1 import Block
+from lark_oapi.api.sheets.v3 import Sheet
 
 import bot
 import build_knowledge
 import config
-from rag.feishu import FeishuDocs, FeishuError, SourceLink, load_sources, sources_digest
+from rag.feishu import FeishuDocs, FeishuError, ResourceRef, SourceLink, load_sources, sources_digest
 from rag.pipeline import rag_answer
 from rag.retriever import build_retriever
 from rag.store import SnapshotStore, build_snapshot, read_chunks
 
 
-def link(kind, token):
-    return SourceLink(f"https://example.feishu.cn/{kind}/{token}", kind, token)
+def link(kind, token, sheet_id=None):
+    query = f"?sheet={sheet_id}" if sheet_id else ""
+    return SourceLink(f"https://example.feishu.cn/{kind}/{token}{query}", kind, token, sheet_id)
 
 
 def doc(token, text, *, url=None):
@@ -31,7 +33,8 @@ def doc(token, text, *, url=None):
 
 
 def response(data=None, *, status=200, code=0):
-    return NS(data=data, code=code, raw=NS(status_code=status), success=lambda: code == 0, get_log_id=lambda: None)
+    wire = json.dumps({"code": code, "data": data}).encode() if isinstance(data, dict) else None
+    return NS(data=data, code=code, raw=NS(status_code=status, content=wire), success=lambda: code == 0, get_log_id=lambda: None)
 
 
 def block(block_id, kind, children=(), **fields):
@@ -45,7 +48,8 @@ def text_field(content):
 class LinksAndFeishuTests(unittest.TestCase):
     def test_sdk_client_uses_feishu_domain(self):
         api = FeishuDocs.connect("cli_test", "fake-secret")
-        self.assertEqual(api.resolve(link("docx", "A")), "A")
+        self.assertEqual(api.resolve(link("docx", "A")), ResourceRef("docx", "A"))
+        self.assertTrue(callable(api.client.sheets.v3.spreadsheet_sheet.query))
         self.assertTrue(callable(api.client.docx.v1.document_block.list))
 
     def test_link_validation_and_dedup(self):
@@ -55,7 +59,12 @@ class LinksAndFeishuTests(unittest.TestCase):
                 load_sources(path)
             path.write_text(json.dumps({"urls": [link("wiki", "a").url + "?from=copy#anchor", link("wiki", "a").url + "/"]}), encoding="utf-8-sig")
             self.assertEqual(load_sources(path), [link("wiki", "a")])
-            for invalid in ("https://feishu.cn.attacker.test/docx/a", "https://u@example.feishu.cn/docx/a", "https://example.feishu.cn/sheets/a"):
+            sheets = [link("sheets", "A", "Tab"), link("wiki", "Node", "Tab"), link("sheets", "A")]
+            path.write_text(json.dumps({"urls": [entry.url for entry in sheets] + [sheets[0].url + "&from=copy#anchor"]}),
+                            encoding="utf-8")
+            self.assertEqual(load_sources(path), sheets)
+            for invalid in ("https://feishu.cn.attacker.test/docx/a", "https://u@example.feishu.cn/docx/a",
+                            "https://example.feishu.cn/base/a", "https://example.feishu.cn/sheets/a?sheet=A&sheet=B"):
                 path.write_text(json.dumps({"urls": [invalid]}), encoding="utf-8")
                 with self.assertRaisesRegex(ValueError, "第 1 项"):
                     load_sources(path)
@@ -63,7 +72,7 @@ class LinksAndFeishuTests(unittest.TestCase):
     def test_sdk_wiki_alias_pagination_layout_and_unsupported_type(self):
         wiki_get = Mock(side_effect=[
             response(NS(node=NS(obj_type="docx", obj_token="A"))),
-            response(NS(node=NS(obj_type="sheet", obj_token="Sheet"))),
+            response(NS(node=NS(obj_type="bitable", obj_token="Base"))),
         ])
         get_doc = Mock(return_value=response(NS(document=NS(title="访问说明", revision_id=7))))
         list_page = Mock(side_effect=[
@@ -104,6 +113,62 @@ class LinksAndFeishuTests(unittest.TestCase):
         call = Mock(side_effect=[response(status=429, code=99991400), response("ok")])
         self.assertEqual(FeishuDocs._request("读取", call, None), "ok")
         sleep.assert_called_once_with(1)
+
+    def test_sheet_wiki_and_direct_deduplicate_read_rectangles_and_keep_coordinates(self):
+        responses = {
+            "Tab!A1:AX200": [["编号", "状态"], [0, False]],
+            "Tab!AY1:AY200": [["备注"], [[{"type": "text", "text": "可用 "}, {"type": "url", "text": "链接", "link": "https://elsewhere.invalid/"}]]],
+            "Tab!A201:AX201": [["下页记录"]],
+            "Tab!AY201:AY201": None,
+        }
+        client = self.sheet_client()
+        client.request.side_effect = lambda request: response({"valueRange": {"values": responses[request.paths["range"]]}})
+        wiki = link("wiki", "Node", "Tab")
+        documents, failed = build_knowledge.sync_documents([wiki, link("sheets", "Book", "Tab")], FeishuDocs(client))
+        self.assertEqual(failed, 0)
+        self.assertEqual(len(documents), 1)
+        self.assertEqual(documents[0].metadata, {"source": "feishu/sheets/Book/Tab.md", "title": "任务表 · 主表", "url": wiki.url})
+        for text in ("第 2 行", "编号（A）：0", "状态（B）：FALSE", "备注（AY）：可用 链接", "第 201 行：编号（A）：下页记录"):
+            self.assertIn(text, documents[0].page_content)
+        self.assertNotIn("elsewhere.invalid", documents[0].page_content)
+        requests = [call.args[0] for call in client.request.call_args_list]
+        self.assertEqual([request.paths["range"] for request in requests], list(responses))
+        for request in requests:
+            self.assertEqual(request.uri, "/open-apis/sheets/v2/spreadsheets/:spreadsheet_token/values/:range")
+            self.assertEqual(request.queries, [("valueRenderOption", "FormattedValue")])
+            self.assertEqual({kind.name for kind in request.token_types}, {"TENANT"})
+
+    def test_workbook_only_indexes_visible_grids_but_selected_missing_sheet_does_not_fallback(self):
+        client = self.sheet_client()
+        client.request.return_value = response({"valueRange": {"values": [["记录"]]}})
+        api = FeishuDocs(client)
+        source = link("sheets", "Book")
+        docs = api.fetch(api.resolve(source), source)
+        self.assertEqual([doc.metadata["url"] for doc in docs], [link("sheets", "Book", "Tab").url, link("sheets", "Book", "Second").url])
+        self.assertTrue(all(call.args[0].paths["range"].split("!")[0] in {"Tab", "Second"} for call in client.request.call_args_list))
+        client.request.reset_mock()
+        for sheet_id in ("Missing", "Hidden", "View"):
+            selected = link("sheets", "Book", sheet_id)
+            with self.assertRaisesRegex(FeishuError, "不存在、已隐藏或不是普通工作表"):
+                api.fetch(api.resolve(selected), selected)
+        client.request.assert_not_called()
+
+    @staticmethod
+    def sheet_client():
+        def tab(sheet_id, title, *, hidden=False, kind="sheet", rows=1, cols=1):
+            return Sheet({"sheet_id": sheet_id, "title": title, "hidden": hidden, "resource_type": kind,
+                          "grid_properties": {"row_count": rows, "column_count": cols}})
+
+        sheets = [tab("Tab", "主表", rows=201, cols=51), tab("Second", "附表"),
+                  tab("Hidden", "隐藏表", hidden=True), tab("View", "视图", kind="bitable")]
+        node = NS(obj_type="sheet", obj_token="Book")
+        sheet_query = Mock(return_value=response(NS(sheets=sheets)))
+        book_get = Mock(return_value=response(NS(spreadsheet=NS(title="任务表"))))
+        return NS(
+            request=Mock(),
+            wiki=NS(v2=NS(space=NS(get_node=Mock(return_value=response(NS(node=node)))))),
+            sheets=NS(v3=NS(spreadsheet=NS(get=book_get), spreadsheet_sheet=NS(query=sheet_query))),
+        )
 
 
 class SnapshotTests(unittest.TestCase):
@@ -174,6 +239,35 @@ class SnapshotTests(unittest.TestCase):
                                 capture_output=True, text=True, timeout=45)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_sheet_index_and_citation_only_use_selected_tab_after_rebuild(self):
+        client = LinksAndFeishuTests.sheet_client()
+
+        def range_response(request):
+            cells = {
+                "Tab!A1:AX200": [["名称", "说明"], ["巡检", "每周三"]],
+                "Second!A1:A1": [["附表内容"]],
+            }
+            return response({"valueRange": {"values": cells.get(request.paths["range"])}})
+
+        client.request.side_effect = range_response
+        api = FeishuDocs(client)
+        whole = link("sheets", "Book")
+        picked = link("sheets", "Book", "Tab")
+        documents, _ = build_knowledge.sync_documents([whole], api)
+        self.build(documents, sources_digest([whole]))
+        self.embed.reset_mock()
+        documents, _ = build_knowledge.sync_documents([picked], api)
+        current, stats = self.build(documents, sources_digest([picked]))
+        self.assertEqual((stats["移除"], stats["复用向量"]), (1, 1))
+        self.embed.assert_not_called()
+        collection = self.store.open(current)
+        llm = NS(ainvoke=AsyncMock(return_value=NS(content="每周三", usage_metadata=None)))
+        with patch.object(config, "USE_HYBRID", True), patch("rag.pipeline.get_llm", return_value=llm):
+            retriever = build_retriever(collection, current.count, embed_query=lambda _: [1.0, 0.0])
+            reply = asyncio.run(rag_answer("巡检什么时候？", [], retriever))
+        self.assertIn(picked.url, reply)
+        self.assertNotIn("附表内容", llm.ainvoke.call_args.args[0][0].content)
+
     def test_build_entrypoint_omits_revoked_text_and_preserves_snapshot_on_outage(self):
         source_file = self.path / "sources.json"
         links = [link("docx", "A"), link("docx", "B")]
@@ -181,7 +275,7 @@ class SnapshotTests(unittest.TestCase):
         self.build([doc("A", "撤回正文"), doc("B", "可访问正文")], sources_digest(links))
         api = Mock()
         api.resolve.side_effect = lambda entry: entry.token
-        api.fetch.side_effect = [FeishuError("文档无权限"), doc("B", "可访问正文")]
+        api.fetch.side_effect = [FeishuError("文档无权限"), [doc("B", "可访问正文")]]
         with patch.object(config, "FEISHU_SOURCES_FILE", source_file), patch.object(config, "EMBEDDING_MODEL", "test-model"), \
                 patch("build_knowledge.SnapshotStore", return_value=self.store), patch.object(FeishuDocs, "connect", return_value=api), \
                 patch("build_knowledge.get_embeddings", side_effect=AssertionError("unchanged vector should be reused")):
