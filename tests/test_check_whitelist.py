@@ -9,11 +9,14 @@ import unittest
 from unittest.mock import Mock, patch
 
 import lark_oapi as lark
+from lark_oapi.core.enum import HttpMethod
 
 from document_actions.check_whitelist import cards, handle_card_action
 from document_actions.check_whitelist.journal import Journal
 from document_actions.check_whitelist.protocol import Alert, Rejected
-from document_actions.check_whitelist.sheet import HEADERS, Merge, REASON, FeishuSheet, Snapshot, plan_remove, plan_write
+from document_actions.check_whitelist.sheet import (
+    HEADERS, Merge, REASON, FeishuSheet, Snapshot, Step, WritePlan, plan_remove, plan_write,
+)
 from document_actions.check_whitelist.tasktool import TaskToolPolicy, parse_alert
 from document_actions.check_whitelist.workflow import FeishuMessages, Settings, Workflow
 
@@ -162,6 +165,11 @@ class MemorySheet:
         elif step.kind == 'insert':
             rows.insert(step.row - 1, EMPTY)
             merges = [m.shifted() if m.first >= step.row else m for m in merges]
+        elif step.kind == 'delete':
+            if any(m.first <= step.row <= m.last for m in merges):
+                raise AssertionError('delete crosses a merge')
+            rows.pop(step.row - 1)
+            merges = [m.shifted(-1) if m.first > step.row else m for m in merges]
         elif step.kind == 'merge':
             merges.append(Merge(step.row, step.end))
         elif step.kind == 'clear_anchor':
@@ -192,7 +200,7 @@ class SheetTests(unittest.TestCase):
             (None, '1#555', 'keep group', person)), (Merge(3, 6), Merge(7, 8)))
         plan = plan_remove(initial, RULE, '1#11631', OWNER)
         self.assertEqual([(s.kind, s.row, s.end) for s in plan.steps],
-                         [('unmerge', 3, 6), ('anchor', 5, 5), ('clear_anchor', 3, 3), ('merge', 5, 6)])
+                         [('unmerge', 3, 6), ('anchor', 5, 5), ('delete', 3, 3), ('merge', 4, 5)])
         self.assertEqual(plan.original_entry, initial.rows[2])
         sheet = MemorySheet(initial)
         for step in plan.steps:
@@ -200,25 +208,46 @@ class SheetTests(unittest.TestCase):
             self.assertTrue(plan.step_matches(sheet.state, step))
             # Even between requests the checker sees the surviving task under the same rule.
             self.assertIsNone(plan_write(sheet.state, RULE, '2#11631', OWNER))
-        self.assertEqual(sheet.state.rows[2], EMPTY)
-        self.assertEqual(sheet.state.rows[4], (RULE,) + initial.rows[4][1:])
-        self.assertEqual(sheet.state.rows[5:], initial.rows[5:])
-        self.assertEqual(sheet.state.rows[1], initial.rows[1])
-        self.assertEqual(sheet.state.merges, (Merge(5, 6), Merge(7, 8)))
+        self.assertEqual(sheet.state.rows,
+                         initial.rows[:2] + (EMPTY, (RULE,) + initial.rows[4][1:]) + initial.rows[5:])
+        self.assertEqual(sheet.state.merges, (Merge(4, 5), Merge(6, 7)))
         self.assertIsNone(plan_remove(sheet.state, RULE, '1#11631', OWNER))
 
-    def test_remove_non_anchor_only_clears_b_to_d_and_singleton_only_clears_a_to_d(self):
+    def test_remove_middle_row_keeps_anchor_and_shrinks_merge(self):
+        initial = sample_sheet()
+        initial = replace(initial, rows=initial.rows[:3] + ((None, '1#222', 'keep', None),) + initial.rows[3:],
+                          merges=(Merge(2, 4),))
+        plan = plan_remove(initial, RULE, '2#11631', OWNER)
+        self.assertEqual([(s.kind, s.row, s.end) for s in plan.steps],
+                         [('unmerge', 2, 4), ('delete', 3, 3), ('merge', 2, 3)])
+        sheet = MemorySheet(initial)
+        for step in plan.steps:
+            sheet.execute(step, plan)
+            self.assertTrue(plan.step_matches(sheet.state, step))
+        self.assertEqual(sheet.state.rows, initial.rows[:2] + initial.rows[3:])
+        self.assertEqual(sheet.state.merges, (Merge(2, 3),))
+
+    def test_remove_rejects_delete_through_unrelated_merge(self):
+        initial = sample_sheet()
+        state = replace(initial, merges=initial.merges + (Merge(3, 5, 5, 5),))
+        with self.assertRaisesRegex(Rejected, '穿过其他合并区域'):
+            plan_remove(state, RULE, '2#11631', OWNER)
+
+    def test_remove_uses_delete_dimension_with_inclusive_one_based_indices(self):
         initial = sample_sheet()
         sheet = FeishuSheet(Mock(), 'wiki', 'tab')
         sheet._spreadsheet = 'book'
         with patch('document_actions.check_whitelist.sheet.raw_request') as call:
             for rule, task in ((RULE, '2#11631'), (OTHER, '1#11631')):
                 plan = plan_remove(initial, rule, task, OWNER)
-                self.assertEqual(len(plan.steps), 1)
-                sheet.execute(plan.steps[0], plan)
+                step, = (step for step in plan.steps if step.kind == 'delete')
+                sheet.execute(step, plan)
+        for item in call.call_args_list:
+            self.assertEqual(item.args[1:4], (
+                HttpMethod.DELETE, '/open-apis/sheets/v2/spreadsheets/:token/dimension_range', {'token': 'book'}))
         self.assertEqual([item.kwargs['body'] for item in call.call_args_list], [
-            {'valueRange': {'range': 'tab!B3:D3', 'values': [['', '', '']]}},
-            {'valueRange': {'range': 'tab!A4:D4', 'values': [['', '', '', '']]}},
+            {'dimension': dict(sheetId='tab', majorDimension='ROWS', startIndex=3, endIndex=3)},
+            {'dimension': dict(sheetId='tab', majorDimension='ROWS', startIndex=4, endIndex=4)},
         ])
 
     def test_remove_does_not_touch_global_entry_and_unmerges_empty_group(self):
@@ -230,12 +259,11 @@ class SheetTests(unittest.TestCase):
         initial = replace(initial, rows=initial.rows[:1] + ((RULE, '1#112', 'also local', None), EMPTY) + initial.rows[3:])
         plan = plan_remove(initial, RULE, '1#112', OWNER)
         self.assertTrue(plan.still_ignored)
-        self.assertEqual([step.kind for step in plan.steps], ['unmerge', 'clear_anchor'])
+        self.assertEqual([step.kind for step in plan.steps], ['unmerge', 'delete'])
         sheet = MemorySheet(initial)
         for step in plan.steps:
             sheet.execute(step, plan)
-        self.assertEqual(sheet.state.rows[4], initial.rows[4])
-        self.assertEqual(sheet.state.rows[1], EMPTY)
+        self.assertEqual(sheet.state.rows, initial.rows[:1] + initial.rows[2:])
         self.assertEqual(sheet.state.merges, ())
 
     def test_grouped_duplicate_checks_and_single_group_or_new_group_plans(self):
@@ -493,7 +521,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.journal.get(CARD_ID)['outcome'], 'rejected')
         self.assertEqual(self.sheet.calls, [])
 
-    def test_card_remove_only_clears_selected_rule_for_original_task(self):
+    def test_card_remove_only_deletes_selected_rule_for_original_task(self):
         self.messages.alert.return_value = Alert(CHAT, 1, 11631, OWNER, (RULE, OTHER))
         flow = self.workflow()
         self.queue(flow, text=REMOVE_COMMAND)
@@ -501,10 +529,11 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.card_callback(flow, rule=OTHER).toast.type, 'success')
         self.assertTrue(flow.run_one())
         self.assertEqual(self.journal.get(CARD_ID)['outcome'], 'removed')
-        self.assertEqual(self.sheet.calls, ['clear_anchor'])
-        self.assertEqual(self.sheet.state.rows[2], sample_sheet().rows[2])
+        self.assertEqual(self.sheet.calls, ['delete'])
+        original = sample_sheet().rows
+        self.assertEqual(self.sheet.state.rows, original[:3] + original[4:])
 
-    def test_card_remove_uses_same_multiselect_and_only_clears_selected_records(self):
+    def test_card_remove_uses_same_multiselect_and_only_deletes_selected_rows(self):
         missing = 'NoRecordRule'
         rules = (RULE, OTHER, THIRD, missing)
         self.messages.alert.return_value = Alert(CHAT, 1, 11631, OWNER, rules)
@@ -521,9 +550,9 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.sheet.calls, [])
         flow.run_one()
         self.assertFalse(flow.run_one())
-        self.assertEqual(self.sheet.calls, ['unmerge', 'anchor', 'clear_anchor', 'clear_anchor'])
-        self.assertEqual(self.sheet.state.rows[2], (RULE,) + initial.rows[2][1:])
-        self.assertEqual(self.sheet.state.rows[4:6], (initial.rows[4], (THIRD, '1#11631', 'keep', None)))
+        self.assertEqual(self.sheet.calls, ['unmerge', 'anchor', 'delete', 'delete'])
+        self.assertEqual(self.sheet.state.rows, (HEADERS, (RULE,) + initial.rows[2][1:], initial.rows[4],
+                                                 (THIRD, '1#11631', 'keep', None), EMPTY))
         job = self.journal.get(CARD_ID)
         self.assertEqual(job['outcome'], 'removed')
         self.assertIn(f'已去除：{RULE}、{OTHER}', job['reply_text'])
@@ -540,8 +569,8 @@ class WorkflowTests(unittest.TestCase):
         flow.run_one()
         self.assertEqual(self.card_callback(flow, rule=[RULE, OTHER]).toast.type, 'success')
         flow.run_one()
-        self.assertEqual(self.sheet.calls, ['clear_anchor'])
-        self.assertEqual(self.sheet.state.rows[4], global_entry)
+        self.assertEqual(self.sheet.calls, ['delete'])
+        self.assertEqual(self.sheet.state.rows[3], global_entry)
         reply = self.messages.reply.call_args.args[2]
         self.assertIn(f'没有单独记录（仍在全规则白名单）：{RULE}', reply)
         self.assertIn(f'已去除单独记录（仍在全规则白名单）：{OTHER}', reply)
@@ -601,28 +630,56 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn(REMOVE_COMMAND + ' 规则代号', self.journal.get(JOB)['reply_text'])
         self.assertEqual(self.journal.get('om_denied')['outcome'], 'rejected')
         self.assertEqual(self.journal.get('om_unlisted')['outcome'], 'rejected')
-        for id in ('om_clear', 'om_clear', 'om_already_clear'):
+        for id in ('om_delete', 'om_delete', 'om_already_deleted'):
             self.queue(flow, actor=ACTOR, job=id, text=f'{REMOVE_COMMAND} {OTHER}')
         flow.run_one()
         flow.run_one()
         self.assertFalse(flow.run_one())
-        self.assertEqual(self.sheet.calls, ['clear_anchor'])
-        cleared = self.journal.get('om_clear')
-        self.assertEqual((cleared['action'], cleared['outcome'], cleared['reply_to']), ('remove', 'removed', PARENT))
-        self.assertIn('恢复检查', cleared['reply_text'])
-        self.assertEqual(self.journal.read_plan(cleared).original_entry, sample_sheet().rows[3])
-        self.assertEqual(self.journal.get('om_already_clear')['outcome'], 'absent')
+        self.assertEqual(self.sheet.calls, ['delete'])
+        deleted = self.journal.get('om_delete')
+        self.assertEqual((deleted['action'], deleted['outcome'], deleted['reply_to']), ('remove', 'removed', PARENT))
+        self.assertIn('恢复检查', deleted['reply_text'])
+        self.assertEqual(self.journal.read_plan(deleted).original_entry, sample_sheet().rows[3])
+        self.assertEqual(self.journal.get('om_already_deleted')['outcome'], 'absent')
 
-    def test_remove_restart_after_clear_verifies_without_clearing_again(self):
+    def test_remove_restart_after_delete_verifies_without_deleting_again(self):
         self.messages.alert.return_value = Alert(CHAT, 2, 11631, OWNER, (RULE,))
         self.queue(self.workflow(), text=REMOVE_COMMAND)
         plan = plan_remove(self.sheet.state, RULE, '2#11631', OWNER)
         self.journal.remember_plan(JOB, plan)
-        self.journal.stage(JOB, 0, True)
         self.sheet.execute(plan.steps[0], plan)
+        self.journal.stage(JOB, 1, True)
+        self.sheet.execute(plan.steps[1], plan)
+        self.workflow().run_one()
+        self.assertEqual(self.sheet.calls, ['unmerge', 'delete'])
+        self.assertEqual(self.sheet.state.merges, ())
+        self.assertEqual(self.sheet.state.rows, sample_sheet().rows[:2] + sample_sheet().rows[3:])
+        self.assertEqual(self.journal.get(JOB)['outcome'], 'removed')
+
+    def test_unconfirmed_delete_does_not_retry_or_process_another_row(self):
+        self.messages.alert.return_value = Alert(CHAT, 1, 11631, OWNER, (OTHER,))
+        flow = self.workflow()
+        self.queue(flow, text=REMOVE_COMMAND)
+        self.sheet.fail_before = 'delete'
+        flow.run_one()
+        self.assertEqual(self.journal.get(JOB)['outcome'], 'blocked')
+        self.queue(self.workflow(), job='om_pending', text=REMOVE_COMMAND)
+        self.workflow().run_one()
+        self.assertEqual(self.journal.get('om_pending')['outcome'], 'paused')
+        self.assertEqual(self.sheet.calls, ['delete'])
+        self.assertEqual(self.sheet.state, sample_sheet())
+
+    def test_remove_resumes_legacy_clear_plan_without_switching_to_delete(self):
+        self.messages.alert.return_value = Alert(CHAT, 2, 11631, OWNER, (RULE,))
+        self.queue(self.workflow(), text=REMOVE_COMMAND)
+        before = sample_sheet()
+        after = replace(before, rows=before.rows[:2] + (EMPTY,) + before.rows[3:])
+        step = Step('clear_entry', 3, 3, before.digest(), after.digest())
+        plan = WritePlan(RULE, '2#11631', OWNER, False, (step,), action='remove', original_entry=before.rows[2])
+        self.journal.remember_plan(JOB, plan)
         self.workflow().run_one()
         self.assertEqual(self.sheet.calls, ['clear_entry'])
-        self.assertEqual(self.sheet.state.merges, sample_sheet().merges)
+        self.assertEqual(self.sheet.state, after)
         self.assertEqual(self.journal.get(JOB)['outcome'], 'removed')
 
     def test_legacy_db_and_inflight_plan_default_to_add(self):

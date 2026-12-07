@@ -57,8 +57,8 @@ class Merge:
     left: int = 1
     right: int = 1
 
-    def shifted(self):
-        return replace(self, first=self.first + 1, last=self.last + 1)
+    def shifted(self, offset=1):
+        return replace(self, first=self.first + offset, last=self.last + offset)
 
 
 @dataclass(frozen=True)
@@ -209,7 +209,7 @@ def _replace_row(snapshot, index, cells):
 
 
 def plan_remove(snapshot: Snapshot, rule: str, task: str, owner: str) -> WritePlan | None:
-    """Clear a single rule-specific record without deleting or moving sheet rows."""
+    """Delete the row for a rule-specific record and repair its group's merge."""
     if rule == ALL_RULES:
         raise Rejected("不能通过群指令去除全规则白名单。")
     groups, entries, a_merges = _layout(snapshot)
@@ -223,27 +223,32 @@ def plan_remove(snapshot: Snapshot, rule: str, task: str, owner: str) -> WritePl
     _, start, last = next(group for group in groups if group[1] <= row <= group[2])
     state, steps = snapshot, []
     original = state.rows[row - 1]
-    if row != start:
-        # A belongs to the group; only clear the matching task's B:D.
-        _stage(steps, "clear_entry", row, row, state, _replace_row(state, row, _EMPTY))
-    else:
-        old = a_merges.get(start)
-        if old is not None:
-            state = _stage(steps, "unmerge", old.first, old.last, state,
-                           replace(state, merges=tuple(m for m in state.merges if m != old)))
+    group_merge = a_merges.get(start)
+    affected = group_merge if group_merge is not None and row <= group_merge.last else None
+    if any(m != affected and m.first <= row <= m.last for m in state.merges):
+        raise Rejected("目标行穿过其他合并区域，未删除；请联系维护者检查表格。")
+    if affected is not None:
+        state = _stage(steps, "unmerge", affected.first, affected.last, state,
+                       replace(state, merges=tuple(m for m in state.merges if m != affected)))
 
+    anchor = start
+    if row == start:
         anchor = next((i for i in range(start + 1, last + 1) if state.rows[i - 1][1] is not None), None)
         if anchor is not None:
-            # Set the next anchor before clearing the old one. Between requests
-            # both anchors point to the same rule, so the checker never inherits
-            # a neighboring rule for surviving rows, even on a crash.
+            # Keep the surviving records under the same rule even if the
+            # process stops between moving the anchor and deleting the row.
             cells = (rule,) + state.rows[anchor - 1][1:]
             state = _stage(steps, "anchor", anchor, anchor, state, _replace_row(state, anchor, cells))
 
-        state = _stage(steps, "clear_anchor", row, row, state, _replace_row(state, row, _EMPTY))
-        if old is not None and anchor is not None and anchor < old.last:
-            _stage(steps, "merge", anchor, old.last, state,
-                   replace(state, merges=state.merges + (Merge(anchor, old.last),)))
+    shifted = tuple(m.shifted(-1) if m.first > row else m for m in state.merges)
+    state = _stage(steps, "delete", row, row, state,
+                   replace(state, rows=state.rows[:row - 1] + state.rows[row:], merges=shifted))
+    if affected is not None and anchor is not None:
+        first = anchor - int(anchor > row)
+        end = affected.last - 1
+        if first < end:
+            _stage(steps, "merge", first, end, state,
+                   replace(state, merges=state.merges + (Merge(first, end),)))
 
     return WritePlan(rule, task, owner, False, tuple(steps), action=REMOVE,
                      still_ignored=global_entry, original_entry=original)
@@ -322,6 +327,12 @@ class FeishuSheet:
                               "startIndex": step.row - 1, "endIndex": step.row},
                 "inheritStyle": "BEFORE",
             })
+        elif step.kind == "delete":
+            # Unlike insert_dimension_range, both delete indices are 1-based and inclusive.
+            self._request(HttpMethod.DELETE, "dimension_range", body={
+                "dimension": {"sheetId": self.sheet_id, "majorDimension": "ROWS",
+                              "startIndex": step.row, "endIndex": step.row},
+            })
         elif step.kind in {"merge", "unmerge"}:
             body = {"range": f"{self.sheet_id}!A{step.row}:A{step.end}"}
             if step.kind == "merge":
@@ -337,6 +348,7 @@ class FeishuSheet:
         elif step.kind == "anchor":
             self._write_row("A", "A", step.row, [plan.rule])
         elif step.kind == "clear_anchor":
+            # Old persisted plans must keep their original steps and snapshot hashes.
             self._write_row("A", "D", step.row, [""] * 4)
         elif step.kind == "clear_entry":
             self._write_row("B", "D", step.row, [""] * 3)
