@@ -317,10 +317,82 @@ class BotTests(unittest.TestCase):
             bot.do_p2_im_message_receive_v1(event("allowed", "p2p"), retriever)
             handle.assert_not_called()
             bot.do_p2_im_message_receive_v1(event("allowed", "group"), retriever)
-            handle.assert_called_once_with("allowed", "unknown", "问题", retriever)
+            handle.assert_called_once_with("allowed", "unknown", "问题", retriever, quoted="")
         with patch.object(config, "ALLOWED_CHAT_IDS", set()), patch.object(bot.lark.ws, "Client") as ws:
             self.assertEqual(bot.main(), 1)
             ws.assert_not_called()
+
+    def test_reply_to_bot_message_includes_the_sent_text(self):
+        bot._sent_messages.clear()
+        resp = NS(success=lambda: True, code=0, msg="", data=NS(message_id="om_bot"))
+        with patch.object(bot._client.im.v1.message, "create", return_value=resp):
+            bot._send_message_sync("oc_chat", "每周三巡检")
+        self.assertEqual(bot._sent_messages["om_bot"], "每周三巡检")
+
+        event = NS(event=NS(sender=None, message=NS(
+            chat_id="allowed", chat_type="group", message_id="om_reply", parent_id="om_bot",
+            create_time=str(bot._BOT_START_TIME * 1000),
+            message_type="text", content='{"text": "展开说说"}',
+        )))
+        retriever = object()
+        with patch.object(bot, "_processed_ids", set()), patch.object(config, "ALLOWED_CHAT_IDS", {"allowed"}), \
+                patch.object(bot, "_handle_text_message") as handle:
+            bot.do_p2_im_message_receive_v1(event, retriever)
+        handle.assert_called_once_with("allowed", "unknown", "展开说说", retriever, quoted="每周三巡检")
+
+    def test_uncached_reply_reads_any_parent_message(self):
+        bot._sent_messages.clear()
+
+        def fetched(request):
+            if request.message_id == "om_bot_remote":
+                content = json.dumps({"zh_cn": {"title": "", "content": [[{"tag": "md", "text": "每周三巡检"}]]}})
+                item = NS(msg_type="post", sender=NS(sender_type="app", id_type="app_id", id=config.APP_ID),
+                          body=NS(content=content))
+            else:
+                item = NS(msg_type="text", sender=NS(sender_type="user", id_type="open_id", id="ou_other"),
+                          body=NS(content=json.dumps({"text": "同事的问题"})))
+            return NS(success=lambda: True, code=0, data=NS(items=[item]))
+
+        with patch.object(bot._client.im.v1.message, "get", side_effect=fetched):
+            self.assertEqual(bot._quoted_message("om_bot_remote"), "每周三巡检")
+            self.assertEqual(bot._quoted_message("om_user_remote"), "同事的问题")
+
+    def test_reply_reads_alert_card_and_ignores_immediate_duplicate(self):
+        bot._sent_messages.clear()
+        bot._recent_turns.clear()
+        content = json.dumps({
+            "header": {"title": {"tag": "plain_text", "content": "任务检查告警"}},
+            "elements": [{"tag": "div", "text": {"tag": "lark_md", "content": "[QuestMain 11113] 金枝叶落之时尾声"}}],
+        }, ensure_ascii=False)
+        item = NS(msg_type="interactive", body=NS(content=content))
+        resp = NS(success=lambda: True, code=0, msg="ok", data=NS(items=[item]))
+
+        def event(message_id):
+            return NS(event=NS(sender=None, message=NS(
+                chat_id="allowed", chat_type="group", message_id=message_id, parent_id="om_card",
+                create_time=str(bot._BOT_START_TIME * 1000),
+                message_type="text", content='{"text": "这个bug怎么修"}',
+            )))
+
+        retriever = object()
+        with patch.object(bot, "_processed_ids", set()), patch.object(config, "ALLOWED_CHAT_IDS", {"allowed"}), \
+                patch.object(bot._client.im.v1.message, "get", return_value=resp), \
+                patch.object(bot, "_handle_text_message") as handle:
+            bot.do_p2_im_message_receive_v1(event("om_reply_1"), retriever)
+            bot.do_p2_im_message_receive_v1(event("om_reply_2"), retriever)
+        handle.assert_called_once_with(
+            "allowed", "unknown", "这个bug怎么修", retriever,
+            quoted="任务检查告警\n[QuestMain 11113] 金枝叶落之时尾声",
+        )
+
+    def test_quoted_bot_message_reaches_model_without_new_documents(self):
+        retriever = NS(ainvoke=AsyncMock(return_value=[]))
+        llm = NS(ainvoke=AsyncMock(return_value=NS(content="简化说明", usage_metadata=None)))
+        with patch("rag.pipeline.get_llm", return_value=llm):
+            reply = asyncio.run(rag_answer("说得再简单一点", [], retriever, quoted="每周三巡检"))
+        self.assertEqual(reply, "简化说明")
+        self.assertIn("每周三巡检", retriever.ainvoke.call_args.args[0])
+        self.assertIn("每周三巡检", llm.ainvoke.call_args.args[0][-1].content)
 
 
 if __name__ == "__main__":

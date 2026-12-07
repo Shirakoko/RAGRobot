@@ -8,16 +8,17 @@ import json
 import re
 import sys
 import time
+from collections import OrderedDict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 
 import lark_oapi as lark
-from lark_oapi.api.im.v1 import CreateMessageRequest, CreateMessageRequestBody
+from lark_oapi.api.im.v1 import CreateMessageRequest, CreateMessageRequestBody, GetMessageRequest
 
 import config
 from rag.feishu import load_sources, sources_digest
-from rag.pipeline import rag_answer
+from rag.pipeline import rag_answer, user_turn
 from rag.retriever import build_retriever
 from rag.store import SnapshotStore
 from utils.conversation import append_history, clear_history, get_history
@@ -27,6 +28,11 @@ from utils.markdown_to_lark import markdown_to_lark
 # ── 全局状态 ────────────────────────────────────────────────
 
 _processed_ids: set[str] = set()
+_sent_messages: OrderedDict[str, str] = OrderedDict()
+_recent_turns: dict[tuple[str, str, str, str], float] = {}
+_SENT_LIMIT = 500
+_QUOTE_LIMIT = 1500
+_TURN_DEDUPE_SECONDS = 15
 _BOT_START_TIME = int(time.time())
 
 
@@ -38,12 +44,113 @@ _client = lark.Client.builder() \
     .build()
 
 
-def _send_message_sync(chat_id: str, lark_content: list) -> None:
+def _remember_sent(message_id: str, text: str) -> None:
+    if not message_id or not text.strip():
+        return
+    _sent_messages[message_id] = text
+    _sent_messages.move_to_end(message_id)
+    while len(_sent_messages) > _SENT_LIMIT:
+        _sent_messages.popitem(last=False)
+
+
+def _trim_quote(text: str) -> str:
+    text = text.strip()
+    if len(text) <= _QUOTE_LIMIT:
+        return text
+    return text[:_QUOTE_LIMIT].rstrip() + "…"
+
+
+def _collect_visible_text(node, out: list[str]) -> None:
+    if isinstance(node, list):
+        for item in node:
+            _collect_visible_text(item, out)
+        return
+    if not isinstance(node, dict) or node.get("tag") == "at":
+        return
+    for key in ("title", "text", "content"):
+        value = node.get(key)
+        if isinstance(value, str) and value.strip():
+            line = re.sub(r"@_user_\d+\s*", "", value).strip()
+            if line and line not in out:
+                out.append(line)
+    for value in node.values():
+        if isinstance(value, (dict, list)):
+            _collect_visible_text(value, out)
+
+
+def _text_from_content(_msg_type: str | None, content: str | None) -> str:
+    if not content:
+        return ""
+    try:
+        payload = json.loads(content)
+    except (TypeError, json.JSONDecodeError):
+        return ""
+    if isinstance(payload, str):
+        return re.sub(r"@_user_\d+\s*", "", payload).strip()
+    lines: list[str] = []
+    _collect_visible_text(payload, lines)
+    return "\n".join(lines).strip()
+
+
+def _fetch_message_text(message_id: str) -> str:
+    """接收事件不含被回复消息的正文，按 parent_id 再读一次。"""
+    try:
+        request = GetMessageRequest.builder().message_id(message_id).build()
+        response = _client.im.v1.message.get(request)
+    except Exception as exc:
+        lark.logger.error(f"读取被回复消息失败: {type(exc).__name__}")
+        return ""
+    if not response.success() or not response.data or not response.data.items:
+        code = getattr(response, "code", None)
+        hint = ""
+        if code in {99991661, 99991663, 99991664, 99991665, 99991668, 99991672, 99991679}:
+            hint = "；读取群里被回复的消息需要开通「获取群组中所有消息」(im:message.group_msg)"
+        lark.logger.error(
+            f"读不到被回复的消息 {message_id} code={code} msg={getattr(response, 'msg', None)}{hint}"
+        )
+        return ""
+    parts = []
+    for item in response.data.items:
+        body = item.body.content if item.body else ""
+        text = _text_from_content(item.msg_type, body)
+        if text and text not in parts:
+            parts.append(text)
+        elif not text:
+            lark.logger.info(f"被回复消息没有可用文本 {message_id} type={item.msg_type}")
+    return "\n\n".join(parts)
+
+
+def _duplicate_turn(chat_id: str, sender_id: str, user_text: str, parent_id: str | None) -> bool:
+    now = time.time()
+    stale = [key for key, seen in _recent_turns.items() if now - seen > _TURN_DEDUPE_SECONDS]
+    for key in stale:
+        del _recent_turns[key]
+    key = (chat_id, sender_id, user_text, parent_id or "")
+    if key in _recent_turns:
+        return True
+    _recent_turns[key] = now
+    return False
+
+
+def _quoted_message(parent_id: str | None) -> str:
+    if not parent_id:
+        return ""
+    cached = _sent_messages.get(parent_id)
+    if cached is None:
+        cached = _fetch_message_text(parent_id)
+        if cached:
+            _remember_sent(parent_id, cached)
+    elif cached:
+        _sent_messages.move_to_end(parent_id)
+    return _trim_quote(cached or "")
+
+
+def _send_message_sync(chat_id: str, text: str) -> None:
     """同步发送 post 富文本消息（lark-oapi 的 ws 事件回调是同步的）。"""
     body = CreateMessageRequestBody.builder() \
         .receive_id(chat_id) \
         .msg_type("post") \
-        .content(json.dumps({"zh_cn": {"title": "", "content": lark_content}})) \
+        .content(json.dumps({"zh_cn": {"title": "", "content": markdown_to_lark(text)}}, ensure_ascii=False)) \
         .build()
     req = CreateMessageRequest.builder() \
         .receive_id_type("chat_id") \
@@ -52,13 +159,17 @@ def _send_message_sync(chat_id: str, lark_content: list) -> None:
     resp = _client.im.v1.message.create(req)
     if not resp.success():
         lark.logger.error(f"发送消息失败 code={resp.code} msg={resp.msg}")
+        return
+    message_id = getattr(getattr(resp, "data", None), "message_id", None)
+    if message_id:
+        _remember_sent(message_id, text)
 
 
-def _handle_text_message(chat_id: str, sender_id: str, user_text: str, retriever) -> None:
+def _handle_text_message(chat_id: str, sender_id: str, user_text: str, retriever, *, quoted: str = "") -> None:
     """/reset 处理 + RAG 回答（在同步回调中用 asyncio.run 调用异步 RAG）。"""
     if user_text.strip() == "/reset":
         clear_history(chat_id, sender_id)
-        _send_message_sync(chat_id, markdown_to_lark("对话历史已清除，重新开始。"))
+        _send_message_sync(chat_id, "对话历史已清除，重新开始。")
         return
 
     history = get_history(chat_id, sender_id)
@@ -68,14 +179,14 @@ def _handle_text_message(chat_id: str, sender_id: str, user_text: str, retriever
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(
                 asyncio.run,
-                rag_answer(user_text, history, retriever),
+                rag_answer(user_text, history, retriever, quoted=quoted),
             )
             reply = future.result()
     except Exception as e:
         lark.logger.error(f"RAG 出错: {type(e).__name__}")
         reply = "抱歉，处理您的请求时出现了问题，请稍后再试。"
-    append_history(chat_id, sender_id, user_text, reply)
-    _send_message_sync(chat_id, markdown_to_lark(reply))
+    append_history(chat_id, sender_id, user_turn(user_text, quoted), reply)
+    _send_message_sync(chat_id, reply)
 
 
 # ── 事件处理器 ──────────────────────────────────────────────
@@ -123,7 +234,26 @@ def do_p2_im_message_receive_v1(data: lark.im.v1.P2ImMessageReceiveV1, retriever
                 or "unknown"
             )
 
-        _handle_text_message(chat_id, sender_id, user_text, retriever)
+        parent_ids = []
+        for candidate in (getattr(message, "parent_id", None), getattr(message, "root_id", None)):
+            if candidate and candidate not in parent_ids:
+                parent_ids.append(candidate)
+        quoted_parts = []
+        for parent_id in parent_ids:
+            text = _quoted_message(parent_id)
+            if text and text not in quoted_parts:
+                quoted_parts.append(text)
+        quoted = _trim_quote("\n\n".join(quoted_parts))
+        if quoted:
+            lark.logger.info(f"引用被回复消息 {parent_ids[0]}")
+        elif parent_ids:
+            lark.logger.info(f"未读到被回复正文 parent={parent_ids}")
+        if _duplicate_turn(chat_id, sender_id, user_text, parent_ids[0] if parent_ids else None):
+            lark.logger.info(f"短时间重复消息已忽略: {msg_id}")
+            return
+        if msg_id:
+            _remember_sent(msg_id, user_text)
+        _handle_text_message(chat_id, sender_id, user_text, retriever, quoted=quoted)
 
     except Exception as e:
         lark.logger.error(f"处理消息异常: {type(e).__name__}")
