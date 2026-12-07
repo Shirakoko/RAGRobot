@@ -26,9 +26,6 @@ ENV/
 # 向量数据库（本地生成，可通过 build_knowledge.py 重建）
 chroma_db/
 
-# 构建缓存
-.build_cache.json
-
 # IDE
 .vscode/
 .idea/

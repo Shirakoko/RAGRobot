@@ -103,7 +103,6 @@ class SnapshotStore:
             warnings.warn(f"无法清理未使用的索引 {collection} ({type(exc).__name__})", stacklevel=2)
 
     def prune(self, active: str) -> None:
-        # This directory is dedicated to Feishu; never touch the legacy local database.
         try:
             for item in self.client.list_collections():
                 name = item if isinstance(item, str) else item.name

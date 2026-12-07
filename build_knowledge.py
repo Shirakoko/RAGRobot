@@ -65,7 +65,6 @@ def run(force: bool) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description="将飞书链接清单同步到本地向量索引")
     parser.add_argument("--force", action="store_true", help="不复用已有向量，强制重新计算")
-    parser.add_argument("--raw-only", action="store_true", help=argparse.SUPPRESS)  # Legacy no-op.
     return run(parser.parse_args().force)
 
 

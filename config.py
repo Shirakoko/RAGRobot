@@ -8,7 +8,6 @@ load_dotenv()
 # 飞书
 APP_ID = os.getenv("APP_ID", "")
 APP_SECRET = os.getenv("APP_SECRET", "")
-ENCRYPT_KEY = os.getenv("ENCRYPT_KEY", "")
 
 # LLM
 DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
