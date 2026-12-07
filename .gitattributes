@@ -1,0 +1,2 @@
+# Keep Windows batch launchers in the line-ending format cmd.exe expects.
+*.bat text eol=crlf
