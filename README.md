@@ -22,6 +22,16 @@
 
    电子表格链接带 `?sheet=TabID` 时只索引指定工作表；省略时索引所有可见的普通工作表。表格按行索引，使用首个非空行的列名和单元格显示值，公式不单独索引。链接里的单元格选区不会缩小范围，隐藏或筛选的行列也不是权限边界；不应把不能向答疑群披露的数据放在被索引的工作表里。回答引用链接会带上工作表 ID。
 
+### 准备本地向量模型
+
+建库和机器人问答都只从磁盘加载向量模型，不会在运行时访问 Hugging Face。知识库上传不包含模型权重，因此建库机器和运行机器都要能读取完整的模型文件：可以复用各自运行账号的 Hugging Face 缓存，或在 `.env` 中用 `EMBEDDING_MODEL_PATH` 指向已下载的同一模型的目录（包含模型权重、`modules.json`、分词器等文件）。例如，在可联网的机器上用 Hugging Face CLI 下载：
+
+```sh
+hf download BAAI/bge-large-zh-v1.5 --local-dir bge-large-zh-v1.5
+```
+
+把下载目录复制到目标机器并填写其绝对路径；`EMBEDDING_MODEL` 保持原值，它用于匹配现有索引，不用因为迁移模型文件而重建知识库。飞书和 DeepSeek 的网络访问不受这个离线设置影响。
+
 ## 手工更新
 
 1. 停止正在运行的 Bot。按需要修改飞书正文或调整链接清单。
@@ -39,6 +49,14 @@
 脚本只传 `feishu_sources.json` 和完整的 `chroma_db/feishu/`，不会同步 `.env`、`local_state/` 或源代码，也不会在云上重算向量。传完才短暂停服务，检查新索引通过后再启动；切换失败会恢复原文件，只有原本在运行的服务才会尝试恢复启动。成功的旧版本保存在 `/opt/sptaskrobot/.knowledge-backups/`，不会自动删除。SSH 登录用户需要有权写入部署目录并免输 sudo 密码管理该服务。上传完成后，用一条能命中新内容的飞书问题验证。
 
 如果本次更新是撤回不能继续显示的资料，先在云端手动停 `sptaskrobot` 再上传，确认失败时旧索引也不会上线。
+
+### 快速上传 Python 代码
+
+等当前白名单操作回执发完、停止云端机器人，然后在 Windows 双击 `上传机器人代码.bat`。脚本复用 `local_state/knowledge_upload_server.txt` 的 SSH 目标；上传成功后，按原来的方式在 Ubuntu 启动机器人。代码上传不依赖 `sptaskrobot.service`，也不会自动停机或开机。
+
+脚本打包本机工作区里的 `bot.py`、`config.py`、`build_knowledge.py`、`check_knowledge.py`，以及 `rag/`、`utils/`、`document_actions/` 下未被 Git 忽略的新增 Python 文件和已跟踪的 Python 文件。**不用先提交**；同名云端文件不同就会被本机版本覆盖。上传前后都检查 Python 语法，替换前把旧文件备份到云端 `/opt/sptaskrobot/.python-code-backups/`。本机删除的源码不会自动从云端删除；如有文件改名或删除，需要另外处理旧文件。
+
+此脚本不上传知识库、`.env`、`local_state/`、`.venv` 或 `requirements.txt`，也不安装依赖。不要在上传期间手工启动机器人。只想本机校验、不连接服务器时，在项目目录运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\deploy\upload_python.ps1 -CheckOnly`。
 
 ## 任务检查白名单
 

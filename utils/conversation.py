@@ -2,8 +2,6 @@
 多轮对话历史管理（内存，进程内）。
 对应原 index.js 的 conversationHistories Map。
 """
-from __future__ import annotations
-
 import time
 
 import config

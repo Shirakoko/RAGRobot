@@ -14,7 +14,7 @@ try {
     }
     if (-not $Server) { $Server = Read-Host 'Server public IP or user@host (default user: ubuntu)' }
     $Server = $Server.Trim()
-    if ($Server -notmatch '^(?:[a-zA-Z0-9_][a-zA-Z0-9_.-]*@)?[a-zA-Z0-9][a-zA-Z0-9.-]*$' -or -not $Server) {
+    if ($Server -notmatch '^(?:[a-zA-Z0-9_][a-zA-Z0-9_.-]*@)?[a-zA-Z0-9][a-zA-Z0-9.-]*$') {
         throw 'Enter a server IP or user@host, without a URL, port or spaces.'
     }
     if ($Server -notlike '*@*') { $Server = "ubuntu@$Server" }

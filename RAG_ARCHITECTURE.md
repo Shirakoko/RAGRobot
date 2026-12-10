@@ -63,7 +63,7 @@ LangChain 在这里主要提供 `Document`、文本切分器、`HuggingFaceEmbed
 
 [`rag/splitter.py`](rag/splitter.py) 先用 `MarkdownHeaderTextSplitter` 按 H1–H4 划分章节，保留标题与层级元数据；再用 `RecursiveCharacterTextSplitter` 按 600 字符切块，重叠配置为 80 字符，优先在中文标点、换行等边界处切。单位是字符，不是模型 token；80 是配置值，并不保证相邻块处处都有 80 字符重叠，也不会跨章节强行重叠。
 
-[`rag/embedder.py`](rag/embedder.py) 封装本地 `HuggingFaceEmbeddings`：默认用 `BAAI/bge-large-zh-v1.5`，默认设备为 CPU，启用向量归一化。模型首次用到时加载，同一进程内复用。建库调用 `embed_documents()`，问答调用 `embed_query()`，让文档和问题处在同一个向量空间里比较。这个阶段不调用 DeepSeek。
+[`rag/embedder.py`](rag/embedder.py) 封装本地 `HuggingFaceEmbeddings`：默认用 `BAAI/bge-large-zh-v1.5`，默认设备为 CPU，启用向量归一化。模型首次用到时从 Hugging Face 本地缓存或 `EMBEDDING_MODEL_PATH` 指定的目录离线加载，同一进程内复用；本地目录不改变索引使用的 `EMBEDDING_MODEL` 标识。建库调用 `embed_documents()`，问答调用 `embed_query()`，让文档和问题处在同一个向量空间里比较。这个阶段不调用 DeepSeek。
 
 [`rag/store.py`](rag/store.py) 用 Chroma `PersistentClient` 保存数据。每条记录包括块 ID（`来源ID:块序号`）、原文、向量和来源元数据。检索命中后拿到的是可直接放进 Prompt 的原文，不需要拿着块 ID 再回飞书查。
 

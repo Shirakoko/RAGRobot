@@ -4,7 +4,7 @@ import argparse
 import sys
 
 import config
-from rag.embedder import get_embeddings
+from rag.embedder import EmbeddingLoadError, get_embeddings
 from rag.feishu import FeishuDocs, FeishuError, load_sources, sources_digest
 from rag.store import SnapshotStore, build_snapshot
 
@@ -50,7 +50,7 @@ def run(force: bool) -> int:
             SnapshotStore(config.FEISHU_INDEX_DIR), documents, digest, config.EMBEDDING_MODEL,
             lambda texts: get_embeddings().embed_documents(texts), force=force,
         )
-    except (FeishuError, ValueError, OSError) as exc:
+    except (FeishuError, ValueError, OSError, EmbeddingLoadError) as exc:
         print(f"[构建失败] 未发布新索引。{exc}", file=sys.stderr)
         return 1
     except Exception as exc:

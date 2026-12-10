@@ -15,6 +15,7 @@ from lark_oapi.api.im.v1 import CreateMessageRequest, CreateMessageRequestBody, 
 
 import config
 from document_actions import check_whitelist
+from rag.embedder import EmbeddingLoadError
 from rag.feishu import load_sources, sources_digest
 from rag.pipeline import rag_answer, user_turn
 from rag.retriever import build_retriever
@@ -68,7 +69,7 @@ def _collect_visible_text(node, out: list[str]) -> None:
         return
     for key in ("title", "text", "content"):
         value = node.get(key)
-        if isinstance(value, str) and value.strip():
+        if isinstance(value, str):
             line = _MENTION_PLACEHOLDER.sub("", value).strip()
             if line and line not in out:
                 out.append(line)
@@ -88,7 +89,7 @@ def _text_from_content(content: str | None) -> str:
         return _MENTION_PLACEHOLDER.sub("", payload).strip()
     lines: list[str] = []
     _collect_visible_text(payload, lines)
-    return "\n".join(lines).strip()
+    return "\n".join(lines)
 
 
 def _fetch_message_text(message_id: str) -> str:
@@ -178,7 +179,8 @@ def _handle_text_message(chat_id: str, sender_id: str, user_text: str, retriever
             )
             reply = future.result()
     except Exception as e:
-        lark.logger.error(f"RAG 出错: {type(e).__name__}")
+        detail = str(e) if isinstance(e, EmbeddingLoadError) else type(e).__name__
+        lark.logger.error(f"RAG 出错: {detail}")
         reply = "抱歉，处理您的请求时出现了问题，请稍后再试。"
     append_history(chat_id, sender_id, user_turn(user_text, quoted), reply)
     _send_message_sync(chat_id, reply)
