@@ -10,7 +10,7 @@ import threading
 import tkinter as tk
 from dataclasses import dataclass
 from pathlib import Path
-from tkinter import messagebox, ttk
+from tkinter import ttk
 from tkinter.scrolledtext import ScrolledText
 
 
@@ -19,9 +19,11 @@ ROOT = DEPLOY.parent
 LOCAL_PYTHON = ROOT / ".venv" / "Scripts" / "python.exe"
 SERVER_FILE = ROOT / "local_state" / "knowledge_upload_server.txt"
 SERVER_PATTERN = re.compile(r"(?:[A-Za-z0-9_][A-Za-z0-9_.-]*@)?[A-Za-z0-9][A-Za-z0-9.-]*")
-CONTROL = {"start", "stop", "status"}
+CONTROL = {"start", "stop", "status", "takeover"}
+TAKEOVER_REQUIRED = 10  # Returned by the remote start helper before changing a manual instance.
 LABELS = {
     "start": "启动远端机器人",
+    "takeover": "停止旧实例并接管",
     "stop": "停止远端机器人",
     "status": "刷新远端状态",
     "code": "上传机器人代码",
@@ -61,8 +63,9 @@ def job_command(action, target, state_file, use_terminal=False):
         command.append("-NonInteractive")
     command += ["-ExecutionPolicy", "Bypass", "-File"]
     if action in CONTROL:
-        command += [str(DEPLOY / "control_robot.ps1"), "-Action", action, "-StateFile", str(state_file)]
-        if action == "start":
+        remote_action = "start" if action == "takeover" else action
+        command += [str(DEPLOY / "control_robot.ps1"), "-Action", remote_action, "-StateFile", str(state_file)]
+        if action == "takeover":
             command.append("-TakeOver")
     elif action == "code":
         command.append(str(DEPLOY / "upload_python.ps1"))
@@ -137,6 +140,7 @@ class RobotManager:
         self.runner = runner
         self.events = queue.Queue()
         self.busy = False
+        self.takeover_available = False
         self.last_build = None
         self.buttons = {}
         self.server = tk.StringVar()
@@ -164,17 +168,28 @@ class RobotManager:
         self.password_check.grid(row=0, column=2, padx=(12, 0), sticky="w")
         ttk.Label(connection, text="机器人状态").grid(row=1, column=0, pady=(8, 0), sticky="w")
         ttk.Label(connection, textvariable=self.status).grid(row=1, column=1, pady=(8, 0), sticky="w")
+        self.takeover_button = ttk.Button(
+            connection, text=LABELS["takeover"], command=lambda: self.start_job("takeover"),
+        )
+        self.takeover_button.grid(row=1, column=2, padx=(12, 0), pady=(8, 0), sticky="w")
+        self.takeover_button.grid_remove()
 
         operations = ttk.LabelFrame(page, text="机器人与代码", padding=10)
         operations.pack(fill="x", pady=(10, 0))
+        operation_buttons = ttk.Frame(operations)
+        operation_buttons.pack(fill="x")
         for action in ("status", "start", "stop", "code"):
-            self.add_button(operations, action)
+            self.add_button(operation_buttons, action)
+        ttk.Label(operations, text="停机前请等白名单回执发完；上传代码前请先停机。").pack(anchor="w", pady=(4, 0))
 
         knowledge = ttk.LabelFrame(page, text="知识库", padding=10)
         knowledge.pack(fill="x", pady=(10, 0))
+        knowledge_buttons = ttk.Frame(knowledge)
+        knowledge_buttons.pack(fill="x")
         for action in ("build", "publish"):
-            self.add_button(knowledge, action)
-        ttk.Label(knowledge, textvariable=self.build_status).pack(side="left", padx=(8, 0))
+            self.add_button(knowledge_buttons, action)
+        ttk.Label(knowledge_buttons, textvariable=self.build_status).pack(side="left", padx=(8, 0))
+        ttk.Label(knowledge, text="本机构建前请先停本机机器人；云端发布会短暂停服，成功后自动启动。").pack(anchor="w", pady=(4, 0))
 
         ttk.Label(page, textvariable=self.activity).pack(anchor="w", pady=(10, 4))
         self.log = ScrolledText(page, wrap="word", height=10, state="disabled")
@@ -186,7 +201,7 @@ class RobotManager:
             self.append_log("未保存 SSH 目标，可在上方填写。\n")
         except (OSError, UnicodeError):
             self.append_log("无法读取已保存的 SSH 目标，请在上方填写。\n")
-        self.server.trace_add("write", lambda *_: self.status.set("未查询"))
+        self.server.trace_add("write", self.on_target_changed)
         self.append_log("先刷新状态确认远端服务。默认使用 SSH 密钥；修改 SSH 目标只影响本次面板。\n")
         self.root.after(60, self.drain_events)
 
@@ -201,51 +216,50 @@ class RobotManager:
         self.log.see("end")
         self.log.configure(state="disabled")
 
+    def show_notice(self, text):
+        self.activity.set(text)
+        self.append_log(text + "\n")
+
+    def show_takeover(self, visible):
+        self.takeover_available = visible
+        if visible:
+            self.takeover_button.grid()
+        else:
+            self.takeover_button.grid_remove()
+
+    def on_target_changed(self, *_):
+        self.status.set("未查询")
+        self.show_takeover(False)
+
     def set_busy(self, busy):
         self.busy = busy
         state = "disabled" if busy else "normal"
         for action, button in self.buttons.items():
             button.configure(state="disabled" if action == "publish" and self.last_build == "failed" else state)
+        self.takeover_button.configure(state=state)
         self.server_entry.configure(state=state)
         self.password_check.configure(state=state)
-
-    def confirm(self, action, target):
-        warnings = {
-            "start": f"启动 {target} 上的机器人？\n"
-                     "如果是首次启动，面板会自动配置服务，不设置开机自启。\n"
-                     "如果有当前账号手动运行的旧机器人，会尝试安全接管。请先等当前白名单操作回执发完。",
-            "stop": f"停止 {target} 上的机器人？请先等当前白名单操作回执发完。",
-            "code": f"将当前工作区的 Python 代码上传到 {target}？\n"
-                    "请先停止远端机器人。上传不会自动重启。",
-            "build": "构建本机知识库？请先停止本机运行的机器人。此操作不会上传到云端。",
-            "publish": f"将当前本机知识库发布到 {target}？\n"
-                       "远端切换会短暂停服；发布成功后会启动机器人，即使它现在处于停止状态。",
-        }
-        prompt = warnings.get(action)
-        if action == "publish" and self.last_build == "skipped":
-            prompt += "\n本次构建有来源跳过，新索引不保留这些来源的旧内容。请先核对日志。"
-        return not prompt or messagebox.askokcancel(LABELS[action], prompt, parent=self.root)
 
     def start_job(self, action):
         if self.busy or (action == "publish" and self.last_build == "failed"):
             return
+        if action == "takeover" and not self.takeover_available:
+            return
         if action in {"build", "code", "publish"} and not LOCAL_PYTHON.is_file():
-            messagebox.showerror(
-                "本机环境未初始化", "请先运行「tools → 初始化环境.bat」安装项目依赖。", parent=self.root,
-            )
+            self.show_notice("本机环境未初始化：请先运行「tools → 初始化环境.bat」。")
             return
         try:
             target = normalize_target(self.server.get()) if action != "build" else ""
         except ValueError as exc:
-            messagebox.showerror("SSH 目标无效", str(exc), parent=self.root)
-            return
-        if not self.confirm(action, target):
+            self.show_notice(f"SSH 目标无效：{exc}")
+            self.server_entry.focus_set()
             return
 
         use_terminal = action != "build" and self.password_mode.get()
         self.set_busy(True)
         self.activity.set(f"正在{LABELS[action]}…")
         if action in CONTROL or action == "publish":
+            self.show_takeover(False)
             self.status.set("待确认")
         if action == "build":
             self.build_status.set("正在构建…")
@@ -276,7 +290,12 @@ class RobotManager:
 
     def finish_job(self, action, result, use_terminal):
         summary = "完成" if result.code == 0 else f"未成功（退出码 {result.code}）"
-        if action in CONTROL:
+        needs_takeover = action == "start" and result.code == TAKEOVER_REQUIRED
+        if needs_takeover:
+            summary = "发现手动运行的旧机器人"
+            self.status.set("旧机器人手动运行中 · 尚未接管")
+            self.show_takeover(True)
+        elif action in CONTROL:
             if result.state == "not-found":
                 self.status.set("尚未配置 · 点击「启动远端机器人」自动配置")
             elif result.state:
@@ -294,19 +313,19 @@ class RobotManager:
             elif result.code == 2:
                 self.last_build = "skipped"
                 summary = "本地已构建，有来源跳过 · 未上传"
-                self.build_status.set(summary)
+                self.build_status.set("有来源跳过 · 不保留旧内容")
+                self.append_log("请先核对跳过的来源。发布后，这些来源的旧内容不会保留在云端索引中。\n")
             else:
                 self.last_build = "failed"
                 self.build_status.set("构建失败 · 暂停发布，直至重新构建成功")
         if use_terminal:
             summary += " · 详细输出见独立终端"
-        self.activity.set(f"{LABELS[action]}：{summary}")
-        self.append_log(self.activity.get() + "\n")
+        self.show_notice(f"{LABELS[action]}：{summary}")
         self.set_busy(False)
 
     def close(self):
         if self.busy:
-            messagebox.showinfo("操作未完成", "请等待当前操作结束再关闭窗口。", parent=self.root)
+            self.show_notice("操作未完成，请等待当前任务结束再关闭窗口。")
         else:
             self.root.destroy()
 

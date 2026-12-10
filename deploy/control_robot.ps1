@@ -59,6 +59,10 @@ try {
     if ($Action -eq 'status' -and $state -ccontains 'LoadState=not-found') {
         exit 0
     }
+    if ($Action -eq 'start' -and $sshExit -eq 10) {
+        # The normal start found a manual bot and did not stop it.
+        exit 10
+    }
     if ($sshExit -ne 0) {
         if ($Action -eq 'start') { throw 'The robot did not start. See the setup or startup error above.' }
         throw 'The remote command failed. Check that the service exists and that start/stop are allowed with sudo -n.'

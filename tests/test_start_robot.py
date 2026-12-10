@@ -53,7 +53,7 @@ class StartRobotTests(unittest.TestCase):
             patch.object(start, "stop_manual") as stop,
             patch.object(start.subprocess, "run") as run,
         ):
-            with self.assertRaisesRegex(RuntimeError, "确认接管"):
+            with self.assertRaisesRegex(start.TakeoverRequired, "停止旧实例并接管"):
                 start.start_locked("ubuntu", False)
         stop.assert_not_called()
         run.assert_not_called()
@@ -81,6 +81,14 @@ class StartRobotTests(unittest.TestCase):
                 start.start_locked("ubuntu", True)
         stop.assert_called_once_with(manual[0])
         self.assertEqual(run.call_count, 2)  # sudo permission and index checks, no start
+
+    def test_manual_instance_detection_returns_distinct_exit_code(self):
+        with (
+            patch.object(start, "use_service", side_effect=start.TakeoverRequired("manual bot found")),
+            patch.object(start, "service_state", return_value=state()),
+            patch("builtins.print"),
+        ):
+            self.assertEqual(start.main(), start.TAKEOVER_REQUIRED)
 
     def test_recognizes_bot_script_but_not_argument_to_another_script(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -16,6 +16,11 @@ UNIT_PATH = Path("/etc/systemd/system") / SERVICE
 SYSTEMCTL = "/usr/bin/systemctl"
 PYTHON = ROOT / ".venv/bin/python"
 BOT = ROOT / "bot.py"
+TAKEOVER_REQUIRED = 10  # Forwarded by control_robot.ps1 to the Windows panel.
+
+
+class TakeoverRequired(RuntimeError):
+    """An old bot was found and must not be stopped without consent."""
 
 # Only this constant script runs under sudo. Create the unit atomically without
 # replacing any existing file/link. Neither repo code nor the venv runs as root.
@@ -181,8 +186,10 @@ def start_locked(user, take_over):
 
     manual = manual_bots()
     if manual:
-        if len(manual) != 1 or not take_over:
-            raise RuntimeError("检测到手动运行的旧机器人，未启动第二个实例。请在管理面板确认接管。")
+        if len(manual) != 1:
+            raise RuntimeError("检测到多个手动运行的机器人，没有停止任何实例。")
+        if not take_over:
+            raise TakeoverRequired("检测到手动运行的旧机器人，未停止它。可在面板点「停止旧实例并接管」。")
         # Check permission to start and the current index before interrupting
         # the manual instance; keep the deployment's Python unprivileged.
         subprocess.run(["sudo", "-n", "-l", SYSTEMCTL, "start", SERVICE], stdout=subprocess.DEVNULL, check=True)
@@ -205,6 +212,9 @@ def main():
     rc = 0
     try:
         use_service(sys.argv[1:] == ["takeover"])
+    except TakeoverRequired as exc:
+        rc = TAKEOVER_REQUIRED
+        say(str(exc))
     except subprocess.CalledProcessError as exc:
         rc = 1
         if exc.cmd[0] == "sudo":
@@ -219,7 +229,7 @@ def main():
         for key in ("LoadState", "ActiveState", "SubState"):
             if key in state:
                 print(f"{key}={state[key]}")
-        if rc and state.get("LoadState") == "loaded" and state.get("ActiveState") in {"failed", "activating"}:
+        if rc == 1 and state.get("LoadState") == "loaded" and state.get("ActiveState") in {"failed", "activating"}:
             subprocess.run(
                 ["sudo", "-n", "/usr/bin/journalctl", "-u", SERVICE, "-n", "20", "--no-pager"],
                 stdout=sys.stderr, check=False,

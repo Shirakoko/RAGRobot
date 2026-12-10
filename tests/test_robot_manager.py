@@ -2,7 +2,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 try:
     import tkinter
@@ -22,7 +22,7 @@ class CommandTests(unittest.TestCase):
 
     def test_remote_commands_route_to_deploy_scripts(self):
         receipt = Path("work dir") / "receipt"
-        for action in ("start", "stop", "status", "code", "publish"):
+        for action in ("start", "stop", "status", "takeover", "code", "publish"):
             with self.subTest(action=action):
                 cmd = manager.job_command(action, "test@192.0.2.1", receipt)
                 self.assertIn("-NonInteractive", cmd)
@@ -30,8 +30,9 @@ class CommandTests(unittest.TestCase):
                 args = cmd[cmd.index("-File") + 1:]
                 if action in manager.CONTROL:
                     self.assertEqual(Path(args[0]).name, "control_robot.ps1")
-                    self.assertEqual(args[1:5], ["-Action", action, "-StateFile", str(receipt)])
-                    self.assertEqual("-TakeOver" in args, action == "start")
+                    remote_action = "start" if action == "takeover" else action
+                    self.assertEqual(args[1:5], ["-Action", remote_action, "-StateFile", str(receipt)])
+                    self.assertEqual("-TakeOver" in args, action == "takeover")
                 elif action == "code":
                     self.assertEqual(Path(args[0]).name, "upload_python.ps1")
                 else:
@@ -80,6 +81,58 @@ class CommandTests(unittest.TestCase):
             result = manager.run_job("status", "192.0.2.1", False, log.append)
         self.assertEqual(result, manager.JobResult(0, "inactive"))
         self.assertEqual(log, ["First line\n", "中文\n"])
+
+
+class PanelFlowTests(unittest.TestCase):
+    def make_panel(self):
+        panel = Mock(busy=False, last_build=None, takeover_available=False)
+        panel.server.get.return_value = "192.0.2.1"
+        panel.password_mode.get.return_value = False
+        return panel
+
+    def test_main_buttons_dispatch_directly(self):
+        for action in ("status", "start", "stop", "code", "build", "publish"):
+            with self.subTest(action=action):
+                panel = self.make_panel()
+                with (
+                    patch.object(manager, "LOCAL_PYTHON") as python,
+                    patch.object(manager.threading, "Thread") as thread,
+                ):
+                    python.is_file.return_value = True
+                    manager.RobotManager.start_job(panel, action)
+                target = "" if action == "build" else "ubuntu@192.0.2.1"
+                thread.assert_called_once_with(target=panel.work, args=(action, target, False), daemon=True)
+                thread.return_value.start.assert_called_once()
+
+    def test_invalid_target_and_missing_python_are_reported_inline(self):
+        panel = self.make_panel()
+        panel.server.get.return_value = ""
+        with patch.object(manager.threading, "Thread") as thread:
+            manager.RobotManager.start_job(panel, "start")
+            panel.server_entry.focus_set.assert_called_once()
+            self.assertIn("SSH 目标无效", panel.show_notice.call_args.args[0])
+            with patch.object(manager, "LOCAL_PYTHON") as python:
+                python.is_file.return_value = False
+                manager.RobotManager.start_job(panel, "build")
+            self.assertIn("本机环境未初始化", panel.show_notice.call_args.args[0])
+        thread.assert_not_called()
+
+    def test_only_detected_manual_start_shows_inline_takeover_button(self):
+        for code in (0, 1, manager.TAKEOVER_REQUIRED):
+            with self.subTest(code=code):
+                panel = Mock()
+                manager.RobotManager.finish_job(panel, "start", manager.JobResult(code), False)
+                if code == manager.TAKEOVER_REQUIRED:
+                    panel.show_takeover.assert_called_once_with(True)
+                else:
+                    panel.show_takeover.assert_not_called()
+                panel.start_job.assert_not_called()
+
+    def test_target_change_clears_takeover_offer(self):
+        panel = self.make_panel()
+        manager.RobotManager.on_target_changed(panel)
+        panel.show_takeover.assert_called_once_with(False)
+        panel.status.set.assert_called_once_with("未查询")
 
 
 if __name__ == "__main__":
