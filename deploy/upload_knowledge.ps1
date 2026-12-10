@@ -1,4 +1,8 @@
-param([string]$Server)
+param(
+    [string]$Server,
+    [switch]$BatchMode,
+    [switch]$NoSaveServer
+)
 
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
@@ -8,11 +12,19 @@ $rememberServer = $true
 $bundle = $null
 
 try {
+    $sshOptions = @('-o', 'ConnectTimeout=20')
+    if ($BatchMode) {
+        [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+        $sshOptions += @('-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes')
+    }
     if (-not $Server -and (Test-Path -LiteralPath $serverFile -PathType Leaf)) {
         $Server = [IO.File]::ReadAllText($serverFile).Trim()
         $rememberServer = -not $Server
     }
-    if (-not $Server) { $Server = Read-Host 'Server public IP or user@host (default user: ubuntu)' }
+    if (-not $Server) {
+        if ($BatchMode) { throw 'No SSH target configured.' }
+        $Server = Read-Host 'Server public IP or user@host (default user: ubuntu)'
+    }
     $Server = $Server.Trim()
     if ($Server -notmatch '^(?:[a-zA-Z0-9_][a-zA-Z0-9_.-]*@)?[a-zA-Z0-9][a-zA-Z0-9.-]*$') {
         throw 'Enter a server IP or user@host, without a URL, port or spaces.'
@@ -42,17 +54,17 @@ try {
     }
 
     Write-Host "[3/4] Uploading to $Server (SSH password may be requested)..."
-    & scp.exe -o ConnectTimeout=20 $bundle "${Server}:$remoteArchive"
+    & scp.exe @sshOptions $bundle "${Server}:$remoteArchive"
     if ($LASTEXITCODE -ne 0) { throw 'Upload failed; the live index has not been changed.' }
 
     Write-Host '[4/4] Checking and switching the server snapshot (SSH password may be requested again)...'
     $script = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'apply_knowledge.sh')).Replace("`r`n", "`n")
     $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($script))
     $remoteCommand = "printf '%s' '$encoded' | base64 -d | /bin/bash -s -- '$remoteArchive'"
-    & ssh.exe -o ConnectTimeout=20 $Server $remoteCommand
+    & ssh.exe @sshOptions $Server $remoteCommand
     if ($LASTEXITCODE -ne 0) { throw 'The server did not confirm success. Read the output above before retrying.' }
 
-    if ($rememberServer) {
+    if ($rememberServer -and -not $NoSaveServer) {
         try {
             New-Item -ItemType Directory -Path $stateDirectory -Force | Out-Null
             [IO.File]::WriteAllText($serverFile, $Server + [Environment]::NewLine)

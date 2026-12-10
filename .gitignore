@@ -42,6 +42,8 @@ local_state/
 # Windows
 Thumbs.db
 desktop.ini
+# Local launcher points at this checkout and its Python installation.
+/机器人管理.lnk
 
 # 日志
 *.log

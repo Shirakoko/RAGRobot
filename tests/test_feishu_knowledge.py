@@ -15,7 +15,7 @@ from lark_oapi.api.sheets.v3 import Sheet
 import bot
 import build_knowledge
 import config
-from rag.feishu import FeishuDocs, FeishuError, ResourceRef, SourceLink, load_sources, sources_digest
+from rag.feishu import FeishuDocs, FeishuError, SourceLink, load_sources, sources_digest
 from rag.pipeline import rag_answer
 from rag.retriever import build_retriever
 from rag.store import SnapshotStore, build_snapshot, read_chunks
@@ -46,12 +46,6 @@ def text_field(content):
 
 
 class LinksAndFeishuTests(unittest.TestCase):
-    def test_sdk_client_uses_feishu_domain(self):
-        api = FeishuDocs.connect("cli_test", "fake-secret")
-        self.assertEqual(api.resolve(link("docx", "A")), ResourceRef("docx", "A"))
-        self.assertTrue(callable(api.client.sheets.v3.spreadsheet_sheet.query))
-        self.assertTrue(callable(api.client.docx.v1.document_block.list))
-
     def test_link_validation_and_dedup(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "sources.json"

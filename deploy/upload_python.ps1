@@ -1,6 +1,7 @@
 param(
     [string]$Server,
-    [switch]$CheckOnly
+    [switch]$CheckOnly,
+    [switch]$BatchMode
 )
 
 $ErrorActionPreference = 'Stop'
@@ -9,6 +10,11 @@ $helper = Join-Path $PSScriptRoot 'apply_python.py'
 $bundle = $null
 
 try {
+    $sshOptions = @('-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=15')
+    if ($BatchMode) {
+        [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+        $sshOptions += @('-o', 'BatchMode=yes')
+    }
     $python = Join-Path $repo '.venv\Scripts\python.exe'
     if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
         throw 'The local .venv is missing. Set up the robot locally before uploading.'
@@ -35,7 +41,10 @@ try {
     if (-not $Server -and (Test-Path -LiteralPath $serverFile -PathType Leaf)) {
         $Server = [IO.File]::ReadAllText($serverFile).Trim()
     }
-    if (-not $Server) { $Server = Read-Host 'Server public IP or user@host (default user: ubuntu)' }
+    if (-not $Server) {
+        if ($BatchMode) { throw 'No SSH target configured.' }
+        $Server = Read-Host 'Server public IP or user@host (default user: ubuntu)'
+    }
     $Server = $Server.Trim()
     if ($Server -notmatch '^(?:[A-Za-z0-9_][A-Za-z0-9_.-]*@)?[A-Za-z0-9][A-Za-z0-9.-]*$') {
         throw 'Enter a server IP or user@host, without a URL, port or spaces.'
@@ -44,13 +53,13 @@ try {
 
     $remoteBundle = "/opt/sptaskrobot/.python-upload-$id.tar.gz"
     Write-Host "[2/3] Staging the code on $Server..."
-    & scp.exe -o StrictHostKeyChecking=yes -o ConnectTimeout=15 $bundle "${Server}:$remoteBundle"
+    & scp.exe @sshOptions $bundle "${Server}:$remoteBundle"
     if ($LASTEXITCODE -ne 0) { throw 'Archive upload failed. Live code has not been changed.' }
 
     Write-Host '[3/3] Checking the cloud bot is stopped, then backing up and applying the code...'
     $encoded = [Convert]::ToBase64String([IO.File]::ReadAllBytes($helper))
     $command = "printf '%s' '$encoded' | base64 -d | /opt/sptaskrobot/.venv/bin/python -B - --apply '$remoteBundle'"
-    & ssh.exe -o StrictHostKeyChecking=yes -o ConnectTimeout=15 $Server $command
+    & ssh.exe @sshOptions $Server $command
     if ($LASTEXITCODE -ne 0) { throw 'The server did not confirm the code update. Read the output above before retrying.' }
     Write-Host 'Done. This script did not start the bot. Start it from Ubuntu when ready.'
     exit 0

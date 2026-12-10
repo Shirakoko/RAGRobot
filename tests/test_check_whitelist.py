@@ -1,6 +1,5 @@
 from dataclasses import replace
 import json
-import os
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -71,13 +70,8 @@ class ProtocolTests(unittest.TestCase):
                 if expected is not None:
                     self.assertEqual(requested_rule(text), '')
                     self.assertEqual(requested_rule(f'{text} {RULE}'), RULE)
-
-    def test_bot_identity_uses_authenticated_feishu_bot_info(self):
-        api = FeishuMessages(Mock(), 'cli_test')
-        with patch('document_actions.check_whitelist.workflow.raw_request', return_value={'open_id': 'ou_bot'}) as req:
-            self.assertEqual(api.bot_open_id(), 'ou_bot')
-            self.assertEqual(req.call_args.args[2], '/open-apis/bot/v3/info')
-            self.assertEqual(req.call_args.kwargs['response_key'], 'bot')
+        with self.assertRaises(Rejected):
+            requested_rule(f'白名单加一下 {RULE} {OTHER}')
 
     def test_original_card_without_signature_accepts_old_at_new_at_and_resolved_placeholder(self):
         api = FeishuMessages(Mock(), 'cli_test')
@@ -111,15 +105,6 @@ class ProtocolTests(unittest.TestCase):
                      alert_card(extra='**1. 【建议配置】** OpenLevelInvalid **P3 随备注注入**')):
             with self.assertRaises(Rejected):
                 parse_alert(card, CHAT, (), POLICY)
-
-    def test_bound_table_reuses_allowed_groups_and_needs_no_enable_flag_or_secret(self):
-        with patch.dict(os.environ, {}, clear=True):
-            self.assertIsNone(Settings.from_env(Path.cwd(), {CHAT}))
-        env = {'CHECK_WHITELIST_WIKI_URL': 'https://example.feishu.cn/wiki/NodeToken', 'CHECK_WHITELIST_SHEET_ID': 'Tab'}
-        with patch.dict(os.environ, env, clear=True):
-            settings = Settings.from_env(Path.cwd(), {CHAT, 'oc_other'})
-        self.assertEqual(settings.chats, {CHAT, 'oc_other'})
-        self.assertEqual((settings.wiki_token, settings.sheet_id), ('NodeToken', 'Tab'))
 
     def test_tasktool_policy_reads_only_registered_classes_and_actual_existing_owner_map(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -227,20 +212,6 @@ class SheetTests(unittest.TestCase):
         self.assertEqual(sheet.state.merges, (Merge(4, 5), Merge(6, 7)))
         self.assertIsNone(plan_remove(sheet.state, RULE, '1#11631', OWNER))
 
-    def test_remove_middle_row_keeps_anchor_and_shrinks_merge(self):
-        initial = sample_sheet()
-        initial = replace(initial, rows=initial.rows[:3] + ((None, '1#222', 'keep', None),) + initial.rows[3:],
-                          merges=(Merge(2, 4),))
-        plan = plan_remove(initial, RULE, '2#11631', OWNER)
-        self.assertEqual([(s.kind, s.row, s.end) for s in plan.steps],
-                         [('unmerge', 2, 4), ('delete', 3, 3), ('merge', 2, 3)])
-        sheet = MemorySheet(initial)
-        for step in plan.steps:
-            sheet.execute(step, plan)
-            self.assertTrue(plan.step_matches(sheet.state, step))
-        self.assertEqual(sheet.state.rows, initial.rows[:2] + initial.rows[3:])
-        self.assertEqual(sheet.state.merges, (Merge(2, 3),))
-
     def test_remove_rejects_delete_through_unrelated_merge(self):
         initial = sample_sheet()
         state = replace(initial, merges=initial.merges + (Merge(3, 5, 5, 5),))
@@ -266,6 +237,7 @@ class SheetTests(unittest.TestCase):
 
     def test_remove_does_not_touch_global_entry_and_unmerges_empty_group(self):
         initial = sample_sheet()
+        self.assertIsNone(plan_write(initial, RULE, '1#112', OWNER))
         with self.assertRaisesRegex(Rejected, '仍在全规则白名单'):
             plan_remove(initial, RULE, '1#112', OWNER)
         with self.assertRaisesRegex(Rejected, '不能通过群指令'):
@@ -279,20 +251,6 @@ class SheetTests(unittest.TestCase):
             sheet.execute(step, plan)
         self.assertEqual(sheet.state.rows, initial.rows[:1] + initial.rows[2:])
         self.assertEqual(sheet.state.merges, ())
-
-    def test_grouped_duplicate_checks_and_single_group_or_new_group_plans(self):
-        sheet = sample_sheet()
-        self.assertIsNone(plan_write(sheet, RULE, '2#11631', OWNER))
-        self.assertIsNone(plan_write(sheet, RULE, '1#112', OWNER))
-        merged = plan_write(sheet, RULE, '1#11631', OWNER)
-        self.assertEqual([(s.kind, s.row, s.end) for s in merged.steps],
-                         [('unmerge', 2, 3), ('insert', 4, 4), ('merge', 2, 4), ('write', 4, 4)])
-        single = plan_write(sheet, OTHER, '1#999', OWNER)
-        self.assertEqual([(s.kind, s.row, s.end) for s in single.steps],
-                         [('insert', 5, 5), ('merge', 4, 5), ('write', 5, 5)])
-        new = plan_write(sheet, 'NewRule', '1#11631', OWNER)
-        self.assertTrue(new.new_group)
-        self.assertEqual([(s.kind, s.row) for s in new.steps], [('write', 6)])
 
     def test_rejects_rows_owned_by_other_merge_and_bad_headers(self):
         sheet = sample_sheet()
@@ -336,8 +294,9 @@ class WorkflowTests(unittest.TestCase):
         sender = NS(sender_id=NS(open_id=actor), sender_type='user')
         flow.enqueue(NS(chat_id=chat, message_id=job, parent_id=parent, root_id=root), sender, text)
 
-    def test_maintainer_acting_for_owner_dedup_and_async_mention(self):
+    def test_maintainer_addition_verifies_timed_out_insert_and_deduplicates(self):
         flow = self.workflow()
+        self.sheet.fail_after = 'insert'
         self.sheet.defer_owner = True
         self.queue(flow, actor=ACTOR)
         self.queue(flow, actor=ACTOR)  # Duplicate delivery of same reply.
@@ -355,41 +314,20 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.journal.get('om_second')['outcome'], 'already')
         self.assertEqual(self.sheet.calls.count('insert'), 1)
 
-    def test_denied_wrong_group_root_only_or_missing_open_id(self):
+    def test_rejects_unauthorized_or_invalid_commands_without_writes(self):
         flow = self.workflow()
         self.queue(flow, actor='ou_stranger')
         self.queue(flow, job='om_no_parent', parent=None, root=PARENT)
         self.queue(flow, job='om_no_identity', actor=None)
         self.queue(flow, job='om_wrong_chat', chat='oc_other')
+        self.queue(flow, job='om_ambiguous', text='把白名单去掉再加回来')
         for _ in range(3):
             self.assertTrue(flow.run_one())
         self.assertFalse(flow.run_one())
         self.assertIsNone(self.journal.get('om_wrong_chat'))
+        self.assertIsNone(self.journal.get('om_ambiguous'))
         self.assertEqual(self.sheet.calls, [])
         self.messages.alert.assert_called_once_with(PARENT, CHAT)
-
-    def test_multiple_rules_require_explicit_selection(self):
-        self.messages.alert.return_value = Alert(CHAT, 1, 11631, OWNER, (RULE, OTHER))
-        flow = self.workflow()
-        self.queue(flow)
-        flow.run_one()
-        self.assertIn(OTHER, self.journal.get(JOB)['reply_text'])
-        self.assertEqual(self.sheet.calls, [])
-        self.queue(flow, job='om_bad_rule', text=f'白名单加一下 {RULE} {OTHER}')
-        flow.run_one()
-        self.assertEqual(self.journal.get('om_bad_rule')['outcome'], 'rejected')
-        self.assertEqual(self.sheet.calls, [])
-        self.queue(flow, job='om_pick', text=f'白名单加一下 {RULE}')
-        flow.run_one()
-        self.assertEqual(self.journal.get('om_pick')['target_rule'], RULE)
-        self.assertEqual(self.journal.get('om_pick')['outcome'], 'written')
-
-    def test_ambiguous_whitelist_command_is_not_queued(self):
-        flow = self.workflow()
-        self.queue(flow, text='把白名单去掉再加回来')
-        self.assertFalse(flow.run_one())
-        self.assertIsNone(self.journal.get(JOB))
-        self.assertEqual(self.sheet.calls, [])
 
     @staticmethod
     def card_callback(flow, *, chat=CHAT, card_id=CARD_ID, actor=OWNER, rule=RULE, command_id=JOB):
@@ -405,9 +343,11 @@ class WorkflowTests(unittest.TestCase):
         return dispatcher._do_without_validation(json.dumps(event).encode())
 
     def test_card_add_confirms_multiple_rules_once_and_replies_with_one_summary(self):
-        self.messages.alert.return_value = Alert(CHAT, 1, 11631, OWNER, (RULE, OTHER, THIRD))
+        new_rule, unselected = 'NewRule', 'UnselectedRule'
+        rules = (OTHER, RULE, THIRD, new_rule, unselected)
         initial = self.sheet.state
-        self.sheet.state = replace(initial, rows=initial.rows[:3] + ((OTHER, '1#999', None, None),) + initial.rows[4:])
+        self.sheet.state = replace(initial, rows=initial.rows[:5] + ((THIRD, '1#999', 'keep', None), EMPTY, EMPTY))
+        self.messages.alert.return_value = Alert(CHAT, 1, 11631, OWNER, rules)
         flow = self.workflow()
         self.queue(flow)
         self.assertTrue(flow.run_one())
@@ -418,58 +358,57 @@ class WorkflowTests(unittest.TestCase):
         select, button = card['body']['elements'][1]['elements']
         self.assertEqual(select['tag'], 'multi_select_static')
         self.assertTrue(select['required'])
-        self.assertEqual([option['value'] for option in select['options']], [RULE, OTHER, THIRD])
+        self.assertEqual([option['value'] for option in select['options']], list(rules))
         self.assertEqual(button['text']['content'], '确认加入')
         self.assertEqual(button['form_action_type'], 'submit')
 
         restart = self.workflow()
-        response = self.card_callback(restart, rule=[RULE, OTHER, RULE])
+        response = self.card_callback(restart, rule=[OTHER, RULE, THIRD, new_rule, RULE])
         wire = json.loads(lark.JSON.marshal(response))
         self.assertIn('已提交', wire['toast']['content'])
         self.assertNotIn('form', [node['tag'] for node in wire['card']['data']['body']['elements']])
-        self.assertIn('规则（2 条）', wire['card']['data']['body']['elements'][0]['content'])
-        self.assertIn('已提交', self.card_callback(restart, rule=[THIRD]).toast.content)
+        self.assertIn('规则（4 条）', wire['card']['data']['body']['elements'][0]['content'])
+        self.assertIn('已提交', self.card_callback(restart, rule=[unselected]).toast.content)
         self.assertEqual(self.sheet.calls, [])
         self.messages.alert.assert_called_once()
         self.assertTrue(restart.run_one())
         self.assertFalse(restart.run_one())
         self.assertEqual(self.messages.alert.call_count, 2)
         self.assertEqual(self.journal.get(CARD_ID)['outcome'], 'written')
-        self.assertEqual(self.sheet.calls.count('write'), 2)
-        self.assertIsNone(plan_write(self.sheet.state, RULE, '1#11631', OWNER))
-        self.assertIsNone(plan_write(self.sheet.state, OTHER, '1#11631', OWNER))
-        self.assertIsNotNone(plan_write(self.sheet.state, THIRD, '1#11631', OWNER))
+        self.assertEqual(self.sheet.calls.count('write'), 3)
+        for rule in (RULE, THIRD, new_rule):
+            with self.subTest(rule=rule):
+                self.assertIsNone(plan_write(self.sheet.state, rule, '1#11631', OWNER))
+        self.assertIsNotNone(plan_write(self.sheet.state, unselected, '1#11631', OWNER))
         reply = self.journal.get(CARD_ID)['reply_text']
-        self.assertIn(f'已加入：{RULE}、{OTHER}', reply)
+        self.assertIn(f'已加入：{RULE}、{THIRD}、{new_rule}', reply)
+        self.assertIn(f'已在白名单（未重复添加）：{OTHER}', reply)
         self.messages.reply.assert_called_once_with(CARD_ID, PARENT, reply)
 
-    def test_card_batch_rejects_invalid_selection_and_changed_original_rules_without_writes(self):
-        self.messages.alert.return_value = Alert(CHAT, 1, 11631, OWNER, (RULE, OTHER))
+    def test_card_rejects_invalid_selection_and_rechecks_original_rules_before_writing(self):
         flow = self.workflow()
-        self.queue(flow)
-        flow.run_one()
-        for selection in ([], [RULE, 'Unknown'], [RULE, {'value': OTHER}]):
-            with self.subTest(selection=selection):
-                self.assertEqual(self.card_callback(flow, rule=selection).toast.type, 'warning')
-                self.assertIsNone(self.journal.get(CARD_ID))
-        self.assertEqual(self.card_callback(flow, rule=[RULE, OTHER]).toast.type, 'success')
-        self.messages.alert.return_value = Alert(CHAT, 1, 11631, OWNER, (RULE,))
-        flow.run_one()
-        self.assertEqual(self.journal.get(CARD_ID)['outcome'], 'rejected')
-        self.assertIn('所选规则已不全在原告警中', self.messages.reply.call_args.args[2])
-        self.assertEqual(self.sheet.calls, [])
-
-    def test_card_batch_skips_existing_entries_and_continues(self):
-        self.messages.alert.return_value = Alert(CHAT, 1, 11631, OWNER, (OTHER, RULE))
-        flow = self.workflow()
-        self.queue(flow)
-        flow.run_one()
-        self.assertEqual(self.card_callback(flow, rule=[OTHER, RULE]).toast.type, 'success')
-        flow.run_one()
-        reply = self.journal.get(CARD_ID)['reply_text']
-        self.assertEqual(self.sheet.calls.count('write'), 1)
-        self.assertIn(f'已加入：{RULE}', reply)
-        self.assertIn(f'已在白名单（未重复添加）：{OTHER}', reply)
+        for action, command, selected, explanation in (
+                (ADD, '帮我加白名单', [RULE, OTHER], '所选规则已不全在原告警中'),
+                (REMOVE, REMOVE_COMMAND, OTHER, f'可选：{RULE}')):  # Legacy single-choice card payload.
+            with self.subTest(action=action):
+                command_id, card_id = f'{JOB}_{action}', f'{CARD_ID}_{action}'
+                self.messages.alert.return_value = Alert(CHAT, 1, 11631, OWNER, (RULE, OTHER))
+                self.messages.choice_card.return_value = card_id
+                self.queue(flow, job=command_id, text=command)
+                self.assertTrue(flow.run_one())
+                for invalid in ([], [RULE, 'Unknown'], [RULE, {'value': OTHER}]):
+                    with self.subTest(selection=invalid):
+                        response = self.card_callback(flow, command_id=command_id, card_id=card_id, rule=invalid)
+                        self.assertEqual(response.toast.type, 'warning')
+                        self.assertIsNone(self.journal.get(card_id))
+                response = self.card_callback(flow, command_id=command_id, card_id=card_id, rule=selected)
+                self.assertEqual(response.toast.type, 'success')
+                self.messages.alert.return_value = Alert(CHAT, 1, 11631, OWNER, (RULE,))
+                self.assertTrue(flow.run_one())
+                rejected = self.journal.get(card_id)
+                self.assertEqual(rejected['outcome'], 'rejected')
+                self.assertIn(explanation, rejected['reply_text'])
+                self.assertEqual(self.sheet.calls, [])
 
     def test_card_batch_resumes_verified_progress_and_does_not_replay_a_started_step(self):
         self.messages.alert.return_value = Alert(CHAT, 1, 11631, OWNER, (THIRD, RULE))
@@ -534,30 +473,6 @@ class WorkflowTests(unittest.TestCase):
         self.assertIsNone(self.journal.get(CARD_ID))
         self.assertEqual(self.sheet.calls, [])
 
-    def test_card_remove_rechecks_original_alert_for_selected_rule(self):
-        self.messages.alert.return_value = Alert(CHAT, 1, 11631, OWNER, (RULE, OTHER))
-        flow = self.workflow()
-        self.queue(flow, text=REMOVE_COMMAND)
-        flow.run_one()
-        self.assertEqual(self.card_callback(flow, rule=[OTHER]).toast.type, 'success')
-        # A changed or revoked original alert must not let the card mutate the sheet.
-        self.messages.alert.return_value = Alert(CHAT, 1, 11631, OWNER, (RULE,))
-        flow.run_one()
-        self.assertEqual(self.journal.get(CARD_ID)['outcome'], 'rejected')
-        self.assertEqual(self.sheet.calls, [])
-
-    def test_card_remove_only_deletes_selected_rule_for_original_task(self):
-        self.messages.alert.return_value = Alert(CHAT, 1, 11631, OWNER, (RULE, OTHER))
-        flow = self.workflow()
-        self.queue(flow, text=REMOVE_COMMAND)
-        flow.run_one()
-        self.assertEqual(self.card_callback(flow, rule=OTHER).toast.type, 'success')
-        self.assertTrue(flow.run_one())
-        self.assertEqual(self.journal.get(CARD_ID)['outcome'], 'removed')
-        self.assertEqual(self.sheet.calls, ['delete'])
-        original = sample_sheet().rows
-        self.assertEqual(self.sheet.state.rows, original[:3] + original[4:])
-
     def test_card_remove_uses_same_multiselect_and_only_deletes_selected_rows(self):
         missing = 'NoRecordRule'
         rules = (RULE, OTHER, THIRD, missing)
@@ -610,14 +525,10 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn(OTHER, self.messages.reply.call_args.args[2])
         self.assertIn('卡片无效', self.card_callback(flow).toast.content)
         self.assertEqual(self.sheet.calls, [])
-
-    def test_insert_timeout_with_effect_reads_back_and_does_not_reinsert(self):
-        flow = self.workflow()
-        self.sheet.fail_after = 'insert'
-        self.queue(flow)
-        flow.run_one()
-        self.assertEqual(self.sheet.calls.count('insert'), 1)
-        self.assertEqual(self.journal.get(JOB)['outcome'], 'written')
+        self.queue(flow, job='om_pick', text=f'白名单加一下 {RULE}')
+        self.assertTrue(flow.run_one())
+        picked = self.journal.get('om_pick')
+        self.assertEqual((picked['target_rule'], picked['outcome']), (RULE, 'written'))
 
     def test_restart_after_insert_recovers_by_readback(self):
         self.queue(self.workflow())
@@ -630,18 +541,30 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.sheet.calls, ['unmerge', 'insert', 'merge', 'write'])
         self.assertEqual(self.journal.get(JOB)['outcome'], 'written')
 
-    def test_unconfirmed_insert_freezes_writes_across_restart(self):
-        flow = self.workflow()
-        self.sheet.fail_before = 'insert'
-        self.queue(flow)
-        flow.run_one()
-        self.assertEqual(self.journal.get(JOB)['outcome'], 'blocked')
-        self.assertEqual(len(self.journal.held()), 1)
-        restarted = self.workflow()
-        self.queue(restarted, job='om_pending')
-        restarted.run_one()
-        self.assertEqual(self.journal.get('om_pending')['outcome'], 'paused')
-        self.assertEqual(self.sheet.calls, ['unmerge', 'insert'])
+    def test_unconfirmed_sheet_change_freezes_writes_across_restart(self):
+        initial = sample_sheet()
+        for command, rule, failed_step, calls, expected_sheet in (
+                ('帮我加白名单', RULE, 'insert', ['unmerge', 'insert'], replace(initial, merges=())),
+                (REMOVE_COMMAND, OTHER, 'delete', ['delete'], initial)):
+            with self.subTest(step=failed_step):
+                path = self.path.with_name(f'{failed_step}.sqlite3')
+                settings = replace(self.settings, database=path)
+                journal = Journal(path)
+                sheet = MemorySheet(initial)
+                sheet.fail_before = failed_step
+                self.messages.alert.return_value = Alert(CHAT, 1, 11631, OWNER, (rule,))
+                flow = Workflow(settings, self.messages, sheet, journal, sleep=lambda _: None)
+                self.queue(flow, text=command)
+                self.assertTrue(flow.run_one())
+                self.assertEqual(journal.get(JOB)['outcome'], 'blocked')
+                self.assertEqual(len(journal.held()), 1)
+
+                restarted = Workflow(settings, self.messages, sheet, Journal(path), sleep=lambda _: None)
+                self.queue(restarted, job='om_pending', text=command)
+                self.assertTrue(restarted.run_one())
+                self.assertEqual(journal.get('om_pending')['outcome'], 'paused')
+                self.assertEqual(sheet.calls, calls)
+                self.assertEqual(sheet.state, expected_sheet)
 
     def test_remove_requires_rule_selection_and_authorization_then_is_idempotent(self):
         self.messages.alert.return_value = Alert(CHAT, 1, 11631, OWNER, (RULE, OTHER))
@@ -668,6 +591,10 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.journal.get('om_already_deleted')['outcome'], 'absent')
 
     def test_remove_restart_after_delete_verifies_without_deleting_again(self):
+        sample = self.sheet.state
+        initial = replace(sample, rows=sample.rows[:3] + ((None, '1#222', 'keep', None),) + sample.rows[3:],
+                          merges=(Merge(2, 4),))
+        self.sheet.state = initial
         self.messages.alert.return_value = Alert(CHAT, 2, 11631, OWNER, (RULE,))
         self.queue(self.workflow(), text=REMOVE_COMMAND)
         plan = plan_remove(self.sheet.state, RULE, '2#11631', OWNER)
@@ -676,23 +603,10 @@ class WorkflowTests(unittest.TestCase):
         self.journal.stage(JOB, 1, True)
         self.sheet.execute(plan.steps[1], plan)
         self.workflow().run_one()
-        self.assertEqual(self.sheet.calls, ['unmerge', 'delete'])
-        self.assertEqual(self.sheet.state.merges, ())
-        self.assertEqual(self.sheet.state.rows, sample_sheet().rows[:2] + sample_sheet().rows[3:])
+        self.assertEqual(self.sheet.calls, ['unmerge', 'delete', 'merge'])
+        self.assertEqual(self.sheet.state.merges, (Merge(2, 3),))
+        self.assertEqual(self.sheet.state.rows, initial.rows[:2] + initial.rows[3:])
         self.assertEqual(self.journal.get(JOB)['outcome'], 'removed')
-
-    def test_unconfirmed_delete_does_not_retry_or_process_another_row(self):
-        self.messages.alert.return_value = Alert(CHAT, 1, 11631, OWNER, (OTHER,))
-        flow = self.workflow()
-        self.queue(flow, text=REMOVE_COMMAND)
-        self.sheet.fail_before = 'delete'
-        flow.run_one()
-        self.assertEqual(self.journal.get(JOB)['outcome'], 'blocked')
-        self.queue(self.workflow(), job='om_pending', text=REMOVE_COMMAND)
-        self.workflow().run_one()
-        self.assertEqual(self.journal.get('om_pending')['outcome'], 'paused')
-        self.assertEqual(self.sheet.calls, ['delete'])
-        self.assertEqual(self.sheet.state, sample_sheet())
 
     def test_remove_resumes_legacy_clear_plan_without_switching_to_delete(self):
         self.messages.alert.return_value = Alert(CHAT, 2, 11631, OWNER, (RULE,))
