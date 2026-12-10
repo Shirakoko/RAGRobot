@@ -9,9 +9,6 @@ import re
 import sys
 import time
 from collections import OrderedDict
-from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).parent))
 
 import lark_oapi as lark
 from lark_oapi.api.im.v1 import CreateMessageRequest, CreateMessageRequestBody, GetMessageRequest
@@ -35,6 +32,7 @@ _SENT_LIMIT = 500
 _QUOTE_LIMIT = 1500
 _TURN_DEDUPE_SECONDS = 15
 _BOT_START_TIME = int(time.time())
+_MENTION_PLACEHOLDER = re.compile(r"@_user_\d+\s*")
 
 
 # ── 飞书客户端（用于发送消息） ──────────────────────────────────
@@ -45,7 +43,7 @@ _client = lark.Client.builder() \
     .build()
 
 
-def _remember_sent(message_id: str, text: str) -> None:
+def _remember_sent(message_id: str | None, text: str) -> None:
     if not message_id or not text.strip():
         return
     _sent_messages[message_id] = text
@@ -71,7 +69,7 @@ def _collect_visible_text(node, out: list[str]) -> None:
     for key in ("title", "text", "content"):
         value = node.get(key)
         if isinstance(value, str) and value.strip():
-            line = re.sub(r"@_user_\d+\s*", "", value).strip()
+            line = _MENTION_PLACEHOLDER.sub("", value).strip()
             if line and line not in out:
                 out.append(line)
     for value in node.values():
@@ -79,7 +77,7 @@ def _collect_visible_text(node, out: list[str]) -> None:
             _collect_visible_text(value, out)
 
 
-def _text_from_content(_msg_type: str | None, content: str | None) -> str:
+def _text_from_content(content: str | None) -> str:
     if not content:
         return ""
     try:
@@ -87,7 +85,7 @@ def _text_from_content(_msg_type: str | None, content: str | None) -> str:
     except (TypeError, json.JSONDecodeError):
         return ""
     if isinstance(payload, str):
-        return re.sub(r"@_user_\d+\s*", "", payload).strip()
+        return _MENTION_PLACEHOLDER.sub("", payload).strip()
     lines: list[str] = []
     _collect_visible_text(payload, lines)
     return "\n".join(lines).strip()
@@ -113,7 +111,7 @@ def _fetch_message_text(message_id: str) -> str:
     parts = []
     for item in response.data.items:
         body = item.body.content if item.body else ""
-        text = check_whitelist.without_credentials(_text_from_content(item.msg_type, body))
+        text = check_whitelist.without_credentials(_text_from_content(body))
         if text and text not in parts:
             parts.append(text)
         elif not text:
@@ -133,17 +131,14 @@ def _duplicate_turn(chat_id: str, sender_id: str, user_text: str, parent_id: str
     return False
 
 
-def _quoted_message(parent_id: str | None) -> str:
-    if not parent_id:
-        return ""
+def _quoted_message(parent_id: str) -> str:
     cached = _sent_messages.get(parent_id)
     if cached is None:
         cached = _fetch_message_text(parent_id)
-        if cached:
-            _remember_sent(parent_id, cached)
-    elif cached:
+        _remember_sent(parent_id, cached)
+    else:
         _sent_messages.move_to_end(parent_id)
-    return _trim_quote(cached or "")
+    return _trim_quote(cached)
 
 
 def _send_message_sync(chat_id: str, text: str) -> None:
@@ -162,8 +157,7 @@ def _send_message_sync(chat_id: str, text: str) -> None:
         lark.logger.error(f"发送消息失败 code={resp.code} msg={resp.msg}")
         return
     message_id = getattr(getattr(resp, "data", None), "message_id", None)
-    if message_id:
-        _remember_sent(message_id, text)
+    _remember_sent(message_id, text)
 
 
 def _handle_text_message(chat_id: str, sender_id: str, user_text: str, retriever, *, quoted: str = "") -> None:
@@ -227,7 +221,7 @@ def do_p2_im_message_receive_v1(data: lark.im.v1.P2ImMessageReceiveV1, retriever
                 _processed_ids.discard(oid)
 
         # 普通问答沿用 @ 占位符清理。
-        user_text = check_whitelist.without_credentials(re.sub(r"@_user_\d+\s*", "", raw_text)).strip()
+        user_text = check_whitelist.without_credentials(_MENTION_PLACEHOLDER.sub("", raw_text)).strip()
         if not user_text:
             return
 
@@ -256,8 +250,7 @@ def do_p2_im_message_receive_v1(data: lark.im.v1.P2ImMessageReceiveV1, retriever
         if _duplicate_turn(chat_id, sender_id, user_text, parent_ids[0] if parent_ids else None):
             lark.logger.info(f"短时间重复消息已忽略: {msg_id}")
             return
-        if msg_id:
-            _remember_sent(msg_id, user_text)
+        _remember_sent(msg_id, user_text)
         _handle_text_message(chat_id, sender_id, user_text, retriever, quoted=quoted)
 
     except Exception as e:

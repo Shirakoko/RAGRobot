@@ -13,7 +13,7 @@ from lark_oapi.core.enum import HttpMethod
 
 from document_actions.check_whitelist import cards, handle_card_action
 from document_actions.check_whitelist.journal import Journal
-from document_actions.check_whitelist.protocol import Alert, Rejected
+from document_actions.check_whitelist.protocol import ADD, REMOVE, Alert, Rejected, command_action, requested_rule
 from document_actions.check_whitelist.sheet import (
     HEADERS, Merge, REASON, FeishuSheet, Snapshot, Step, WritePlan, plan_remove, plan_write,
 )
@@ -58,6 +58,20 @@ def alert_response(**overrides):
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_whitelist_commands_match_keywords_in_either_order(self):
+        for text, expected in (
+            ('帮我加白名单', ADD), ('帮我去除白名单', REMOVE),
+            ('麻烦加一下白名单，谢谢！', ADD), ('白名单 麻烦加一下', ADD),
+            ('去掉这条规则的白名单', REMOVE), ('把任务从白名单里去掉', REMOVE),
+            ('白名单是什么', None), ('加一下', None), ('去掉这条', None),
+            ('白名单是加还是去？', None),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(command_action(text), expected)
+                if expected is not None:
+                    self.assertEqual(requested_rule(text), '')
+                    self.assertEqual(requested_rule(f'{text} {RULE}'), RULE)
+
     def test_bot_identity_uses_authenticated_feishu_bot_info(self):
         api = FeishuMessages(Mock(), 'cli_test')
         with patch('document_actions.check_whitelist.workflow.raw_request', return_value={'open_id': 'ou_bot'}) as req:
@@ -361,10 +375,21 @@ class WorkflowTests(unittest.TestCase):
         flow.run_one()
         self.assertIn(OTHER, self.journal.get(JOB)['reply_text'])
         self.assertEqual(self.sheet.calls, [])
-        self.queue(flow, job='om_pick', text=f'帮我加白名单 {RULE}')
+        self.queue(flow, job='om_bad_rule', text=f'白名单加一下 {RULE} {OTHER}')
+        flow.run_one()
+        self.assertEqual(self.journal.get('om_bad_rule')['outcome'], 'rejected')
+        self.assertEqual(self.sheet.calls, [])
+        self.queue(flow, job='om_pick', text=f'白名单加一下 {RULE}')
         flow.run_one()
         self.assertEqual(self.journal.get('om_pick')['target_rule'], RULE)
         self.assertEqual(self.journal.get('om_pick')['outcome'], 'written')
+
+    def test_ambiguous_whitelist_command_is_not_queued(self):
+        flow = self.workflow()
+        self.queue(flow, text='把白名单去掉再加回来')
+        self.assertFalse(flow.run_one())
+        self.assertIsNone(self.journal.get(JOB))
+        self.assertEqual(self.sheet.calls, [])
 
     @staticmethod
     def card_callback(flow, *, chat=CHAT, card_id=CARD_ID, actor=OWNER, rule=RULE, command_id=JOB):
@@ -631,7 +656,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.journal.get('om_denied')['outcome'], 'rejected')
         self.assertEqual(self.journal.get('om_unlisted')['outcome'], 'rejected')
         for id in ('om_delete', 'om_delete', 'om_already_deleted'):
-            self.queue(flow, actor=ACTOR, job=id, text=f'{REMOVE_COMMAND} {OTHER}')
+            self.queue(flow, actor=ACTOR, job=id, text=f'把任务从白名单里去掉 {OTHER}')
         flow.run_one()
         flow.run_one()
         self.assertFalse(flow.run_one())

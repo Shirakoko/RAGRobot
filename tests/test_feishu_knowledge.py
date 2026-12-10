@@ -292,7 +292,7 @@ class SnapshotTests(unittest.TestCase):
 
 class BotTests(unittest.TestCase):
     def test_whitelist_reply_bypasses_rag_and_uses_its_own_dedupe(self):
-        for command in ('帮我加白名单', '帮我去除白名单'):
+        for command in ('帮我加白名单', '帮我去除白名单', '白名单请加一下', '白名单里去掉这条'):
             for prefix in ('', '@_user_1 ', '@_user_1'):
                 with self.subTest(command=command, prefix=prefix):
                     text = f'{command} NoSavepointStepInterval'
@@ -316,16 +316,19 @@ class BotTests(unittest.TestCase):
         different_group = Mock(settings=NS(chats={'another'}))
         sender = NS(sender_type='user')
         cases = [
-            (None, [NS(key='@_user_1', id=NS(open_id='ou_bot'))], '未配置可用'),
-            (different_group, [], '当前群未启用'),
-            (enabled, [NS(key='@_user_1', id=NS(open_id='ou_someone_else'))], '只 @ 本机器人'),
-            (enabled, [], '只 @ 本机器人'),
+            (None, [NS(key='@_user_1', id=NS(open_id='ou_bot'))], '@_user_1 帮我加白名单', '未配置可用'),
+            (different_group, [], '@_user_1 帮我加白名单', '当前群未启用'),
+            (enabled, [NS(key='@_user_1', id=NS(open_id='ou_someone_else'))],
+             '@_user_1 帮我加白名单', '只 @ 本机器人'),
+            (enabled, [], '@_user_1 帮我加白名单', '只 @ 本机器人'),
+            (enabled, [NS(key='@_user_1', id=NS(open_id='ou_someone_else'))],
+             '白名单麻烦 @_user_1 加一下', '只 @ 本机器人'),
         ]
-        for workflow, mentions, expected in cases:
-            with self.subTest(expected=expected):
+        for workflow, mentions, text, expected in cases:
+            with self.subTest(text=text, expected=expected):
                 message = NS(chat_id='allowed', chat_type='group', message_id='om_reply', parent_id='om_alert',
                              create_time=str(bot._BOT_START_TIME * 1000), message_type='text', mentions=mentions,
-                             content=json.dumps({'text': '@_user_1 帮我加白名单'}))
+                             content=json.dumps({'text': text}))
                 data = NS(event=NS(sender=sender, message=message))
                 with patch.object(config, 'ALLOWED_CHAT_IDS', {'allowed'}), \
                         patch.object(bot, '_handle_text_message') as rag, \

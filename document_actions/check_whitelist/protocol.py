@@ -9,7 +9,6 @@ import re
 ADD = "add"
 REMOVE = "remove"
 COMMANDS = {ADD: "帮我加白名单", REMOVE: "帮我去除白名单"}
-_ACTIONS = {command: action for action, command in COMMANDS.items()}
 _LEGACY_MARKER = "白名单凭据："  # Keep previously issued footers out of RAG quotes.
 RULE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,95}")
 OPEN_ID = re.compile(r"ou_[A-Za-z0-9_-]+")
@@ -40,8 +39,10 @@ def is_command(text: str) -> bool:
 
 
 def command_action(text: str) -> str | None:
-    words = text.split(maxsplit=1)
-    return _ACTIONS.get(words[0]) if words else None
+    add, remove = "加" in text, "去" in text
+    if "白名单" not in text or add == remove:
+        return None
+    return ADD if add else REMOVE
 
 
 def without_credentials(text: str) -> str:
@@ -50,10 +51,15 @@ def without_credentials(text: str) -> str:
 
 def requested_rule(text: str) -> str:
     words = text.split()
-    if words and words[0] in _ACTIONS and len(words) == 1:
-        return ""
-    if len(words) == 2 and words[0] in _ACTIONS and RULE.fullmatch(words[1]):
-        return words[1]
+    # A whitespace-separated ASCII suffix is reserved for a single rule code.
+    end = len(words)
+    while end and words[end - 1].isascii():
+        end -= 1
+    if command_action(text) is not None:
+        if end == len(words):
+            return ""
+        if end == len(words) - 1 and RULE.fullmatch(words[-1]):
+            return words[-1]
     raise Rejected("请直接回复原告警，使用白名单指令并可在后面指定一个规则代号。")
 
 

@@ -7,7 +7,7 @@ from langchain_text_splitters import (
     RecursiveCharacterTextSplitter,
 )
 
-# 优先在中文标点、段落边界处切分，对应原 findSplitPos 的优先级顺序
+# 优先在中文标点、段落边界处切分。
 _SEPARATORS = ["。", "；", "，", "\n\n", "\n", ".", " ", ""]
 
 _header_splitter = MarkdownHeaderTextSplitter(
@@ -24,27 +24,15 @@ _char_splitter = RecursiveCharacterTextSplitter(
     chunk_size=600,
     chunk_overlap=80,
     separators=_SEPARATORS,
-    length_function=len,
 )
 
 
-def split_documents(docs: list[Document]) -> list[Document]:
-    """先按标题分段保护表格，再切成 ≤600 字符的 chunk。"""
-    chunks: list[Document] = []
-    for doc in docs:
-        source = doc.metadata.get("source", "")
-        # Markdown 文件先按标题切，非 md 直接字符分块
-        if source.endswith(".md") or source.endswith(".txt"):
-            try:
-                header_chunks = _header_splitter.split_text(doc.page_content)
-                for hc in header_chunks:
-                    hc.metadata = {**hc.metadata, **doc.metadata}
-                sub = _char_splitter.split_documents(header_chunks)
-            except Exception:
-                sub = _char_splitter.split_documents([doc])
-        else:
-            sub = _char_splitter.split_documents([doc])
-
-        chunks.extend(sub)
-
-    return chunks
+def split_document(doc: Document) -> list[Document]:
+    """将转成 Markdown 的飞书文档或工作表先按标题分段，再按字符切块。"""
+    try:
+        sections = _header_splitter.split_text(doc.page_content)
+        for section in sections:
+            section.metadata = {**section.metadata, **doc.metadata}
+        return _char_splitter.split_documents(sections)
+    except Exception:
+        return _char_splitter.split_documents([doc])

@@ -376,9 +376,8 @@ class Workflow:
             return
         for index in range(first_stage, len(plan.steps)):
             step = plan.steps[index]
-            if index == first_stage and job["attempted"]:
-                self._verify(plan, step)  # Never replay an operation that might have reached Feishu.
-            else:
+            # Never replay an operation that might have reached Feishu.
+            if index != first_stage or not job["attempted"]:
                 if self.sheet.snapshot().digest() != step.before:
                     raise Rejected(f"第 {index + 1} 阶段前表格发生变化，未继续写入。")
                 self.journal.stage(job["id"], index, True)
@@ -387,7 +386,7 @@ class Workflow:
                 except Exception as exc:
                     detail = str(exc) if isinstance(exc, FeishuCallError) else type(exc).__name__
                     LOG.warning("白名单操作响应未确认 id=%s stage=%s detail=%s", job["id"], step.kind, detail)
-                self._verify(plan, step)
+            self._verify(plan, step)
             self.journal.stage(job["id"], index + 1, False)
 
     def _verify(self, plan, step):

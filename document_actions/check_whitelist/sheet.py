@@ -163,6 +163,10 @@ def _stage(steps, kind, row, end, before, after):
     return after
 
 
+def _replace_row(snapshot, index, cells):
+    return replace(snapshot, rows=snapshot.rows[:index - 1] + (cells,) + snapshot.rows[index:])
+
+
 def plan_write(snapshot: Snapshot, rule: str, task: str, owner: str) -> WritePlan | None:
     groups, entries, a_merges = _layout(snapshot)
     if (rule, task) in entries or (ALL_RULES, task) in entries:
@@ -200,12 +204,8 @@ def plan_write(snapshot: Snapshot, rule: str, task: str, owner: str) -> WritePla
     if row > len(state.rows) or state.rows[row - 1] != _EMPTY:
         raise Rejected("未找到安全的白名单写入位置，请联系维护者检查或扩充工作表。")
     new_row = (rule if new_group else None, task, REASON, None)
-    transition("write", row, row, replace(state, rows=state.rows[:row - 1] + (new_row,) + state.rows[row:]))
+    transition("write", row, row, _replace_row(state, row, new_row))
     return WritePlan(rule, task, owner, new_group, tuple(steps))
-
-
-def _replace_row(snapshot, index, cells):
-    return replace(snapshot, rows=snapshot.rows[:index - 1] + (cells,) + snapshot.rows[index:])
 
 
 def plan_remove(snapshot: Snapshot, rule: str, task: str, owner: str) -> WritePlan | None:

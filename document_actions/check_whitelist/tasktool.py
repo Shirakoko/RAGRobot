@@ -39,8 +39,8 @@ def _registered_rules(source: str) -> frozenset[str]:
             raise ValueError("invalid registry entry")
         # The normal checker files rules by class path. Standalone reports and
         # the global exemption marker aren't rules this card may change.
-        fields = {k.value: v for k, v in zip(entry.keys, entry.values) if isinstance(k, ast.Constant)}
-        if "class_path" in fields and key.value != ALL_RULES:
+        if key.value != ALL_RULES and any(isinstance(field, ast.Constant) and field.value == "class_path"
+                                         for field in entry.keys):
             rules.add(key.value)
     if not rules:
         raise ValueError("no task check rules")
@@ -62,7 +62,7 @@ class TaskToolPolicy:
                 raise ValueError("missing owner map")
             return cls(rules, {alias: identity for alias, identity in owners.items()
                                if isinstance(alias, str) and isinstance(identity, str) and OPEN_ID.fullmatch(identity)})
-        except (OSError, UnicodeError, SyntaxError, yaml.YAMLError, KeyError, TypeError, ValueError):
+        except (OSError, SyntaxError, yaml.YAMLError, KeyError, TypeError, ValueError):
             raise Rejected("无法读取本机 TaskTool 的规则和负责人配置，未改动白名单；请联系维护者。") from None
 
 

@@ -6,13 +6,13 @@ from .protocol import MESSAGE_ID, is_command
 from .workflow import FeishuMessages
 
 
-_LEADING_MENTION = re.compile(r"@_user_[0-9]+")
+_MENTION = re.compile(r"@_user_[0-9]+")
 
 
 def _leading_mentions(text):
     text = text.lstrip()
     keys = []
-    while match := _LEADING_MENTION.match(text):
+    while match := _MENTION.match(text):
         keys.append(match.group())
         text = text[match.end():].lstrip()
     return keys, text.strip()
@@ -46,8 +46,8 @@ def route_message(message, sender, text, *, workflow, client, app_id, bot_open_i
         notice = "Bot 未配置可用的任务检查白名单表，请联系维护者检查配置并重启 Bot。"
     elif message.chat_id not in workflow.settings.chats:
         notice = "当前群未启用任务检查白名单。请在已配置的群中直接回复原告警。"
-    elif not _only_mentions_this_bot(keys, message, app_id, bot_open_id):
-        notice = "请直接回复原告警并发送白名单指令；如需 @，请只 @ 本机器人。"
+    elif _MENTION.search(command) or not _only_mentions_this_bot(keys, message, app_id, bot_open_id):
+        notice = "请直接回复原告警并发送白名单指令；如需 @，请只 @ 本机器人，并放在指令开头。"
     else:
         workflow.enqueue(message, sender, command)
         return True

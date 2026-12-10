@@ -34,8 +34,7 @@ def _optimize_markdown(text: str) -> str:
         result = result.replace(f"{MARK}{i}___", block)
 
     # 压缩连续空行
-    result = re.sub(r"\n{3,}", "\n\n", result)
-    return result
+    return re.sub(r"\n{3,}", "\n\n", result)
 
 
 def markdown_to_lark(text: str) -> list:

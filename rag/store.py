@@ -14,7 +14,7 @@ from uuid import uuid4
 import chromadb
 from langchain_core.documents import Document
 
-from rag.splitter import split_documents
+from rag.splitter import split_document
 
 FORMAT_VERSION = 1  # Bump when splitting or embedding preparation changes.
 COLLECTION = re.compile(r"knowledge_feishu_[a-f0-9]{32}")
@@ -143,7 +143,7 @@ def _copy_source(target, original, source: str, url: str, expected: int) -> None
 
 
 def _insert_source(target, doc: Document, embed_documents) -> int:
-    chunks = split_documents([doc])
+    chunks = split_document(doc)
     source = doc.metadata["source"]
     for offset in range(0, len(chunks), BATCH_SIZE):
         batch = chunks[offset:offset + BATCH_SIZE]
@@ -166,13 +166,15 @@ def build_snapshot(
     old = previous.sources if previous else {}
     incoming = {doc.metadata["source"]: doc for doc in documents}
     digests = {source: hashlib.sha256(doc.page_content.encode()).hexdigest() for source, doc in incoming.items()}
-    stats = {"新增": len(incoming.keys() - old.keys()), "更新": 0,
-             "移除": len(old.keys() - incoming.keys()), "复用向量": 0}
     matches = {source for source in incoming
                if reusable and source in old and old[source].digest == digests[source]}
-    stats["更新"] = sum(source not in matches or old[source].url != incoming[source].metadata["url"]
-                      for source in old.keys() & incoming.keys())
-    stats["复用向量"] = len(matches)
+    stats = {
+        "新增": len(incoming.keys() - old.keys()),
+        "更新": sum(source not in matches or old[source].url != incoming[source].metadata["url"]
+                  for source in old.keys() & incoming.keys()),
+        "移除": len(old.keys() - incoming.keys()),
+        "复用向量": len(matches),
+    }
 
     if previous and reusable and previous.sources_digest == sources_digest and not any(
         stats[key] for key in ("新增", "更新", "移除")

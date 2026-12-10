@@ -144,7 +144,7 @@ class FeishuDocs:
         document = self._request("读取文档信息", self.client.docx.v1.document.get, request).document
         if document is None:
             raise FeishuError("飞书未返回文档信息。", transient=True)
-        title = " ".join((document.title or "飞书文档").split()) or "飞书文档"
+        title = _one_line(document.title or "") or "飞书文档"
         blocks = []
         seen = set()
         page_token = None
@@ -175,7 +175,7 @@ class FeishuDocs:
         spreadsheet = self._request("读取电子表格信息", sheets_api.spreadsheet.get, info_request).spreadsheet
         if spreadsheet is None:
             raise FeishuError("飞书未返回电子表格信息。", transient=True)
-        title = _one_line(spreadsheet.title or "飞书电子表格") or "飞书电子表格"
+        title = _one_line(spreadsheet.title or "") or "飞书电子表格"
         tabs_request = QuerySpreadsheetSheetRequest.builder().spreadsheet_token(token).build()
         tabs = self._request("查询电子表格工作表", sheets_api.spreadsheet_sheet.query, tabs_request).sheets
         if tabs is None:
@@ -197,7 +197,7 @@ class FeishuDocs:
             records = self._read_sheet_rows(token, tab.sheet_id, rows, columns)
             if not records:
                 continue
-            tab_title = _one_line(tab.title or "工作表") or "工作表"
+            tab_title = _one_line(tab.title or "") or "工作表"
             label = f"{title} · {tab_title}"
             result.append(Document(
                 page_content=f"# {label}\n\n{_render_sheet_rows(records)}",
