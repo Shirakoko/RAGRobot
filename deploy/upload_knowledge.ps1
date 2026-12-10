@@ -2,9 +2,16 @@ param([string]$Server)
 
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
+$stateDirectory = Join-Path $repo 'local_state'
+$serverFile = Join-Path $stateDirectory 'knowledge_upload_server.txt'
+$rememberServer = $true
 $bundle = $null
 
 try {
+    if (-not $Server -and (Test-Path -LiteralPath $serverFile -PathType Leaf)) {
+        $Server = [IO.File]::ReadAllText($serverFile).Trim()
+        $rememberServer = -not $Server
+    }
     if (-not $Server) { $Server = Read-Host 'Server public IP or user@host (default user: ubuntu)' }
     $Server = $Server.Trim()
     if ($Server -notmatch '^(?:[a-zA-Z0-9_][a-zA-Z0-9_.-]*@)?[a-zA-Z0-9][a-zA-Z0-9.-]*$' -or -not $Server) {
@@ -44,6 +51,15 @@ try {
     $remoteCommand = "printf '%s' '$encoded' | base64 -d | /bin/bash -s -- '$remoteArchive'"
     & ssh.exe -o ConnectTimeout=20 $Server $remoteCommand
     if ($LASTEXITCODE -ne 0) { throw 'The server did not confirm success. Read the output above before retrying.' }
+
+    if ($rememberServer) {
+        try {
+            New-Item -ItemType Directory -Path $stateDirectory -Force | Out-Null
+            [IO.File]::WriteAllText($serverFile, $Server + [Environment]::NewLine)
+        } catch {
+            Write-Warning "Upload succeeded, but the server address could not be saved to $serverFile."
+        }
+    }
 
     Write-Host 'Done. Send a Feishu question that should match the updated content.'
     exit 0
