@@ -182,7 +182,7 @@ def _handle_text_message(chat_id: str, sender_id: str, user_text: str, retriever
         detail = str(e) if isinstance(e, EmbeddingLoadError) else type(e).__name__
         lark.logger.error(f"RAG 出错: {detail}")
         reply = "抱歉，处理您的请求时出现了问题，请稍后再试。"
-    append_history(chat_id, sender_id, user_turn(user_text, quoted), reply)
+    append_history(chat_id, sender_id, user_text if config.RAG_GROUNDED else user_turn(user_text, quoted), reply)
     _send_message_sync(chat_id, reply)
 
 
@@ -273,7 +273,7 @@ def main() -> int:
         snapshot, collection = SnapshotStore(config.FEISHU_INDEX_DIR).open_active(
             sources_digest(links), config.EMBEDDING_MODEL,
         )
-        retriever = build_retriever(collection, snapshot.count)
+        retriever = build_retriever(collection, snapshot.count, grounded=snapshot.version == 2)
     except Exception as exc:
         detail = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
         print(f"[启动失败] 无法读取飞书知识库：{detail}", file=sys.stderr)

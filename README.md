@@ -73,6 +73,20 @@ Windows 须已信任该服务器的 SSH 主机指纹，且 SSH 登录用户可�
 
 此脚本不上传知识库、`.env`、`local_state/`、`.venv` 或 `requirements.txt`，也不安装依赖。不要在上传期间启动机器人。只想本机校验、不连接服务器时，在项目目录运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\deploy\upload_python.ps1 -CheckOnly`。
 
+## 本地试验：有证据的简短问答
+
+默认仍用旧回答和旧索引。新版按 ActionID 查整行，直接返回所在单元格的值；普通文档问答只引用本轮原文，输出范围随「查值 / 为什么 / 怎么修」而变。完整的已命名规则直接引用原条件；只有告警标题就请用户贴规则和错误原文，不猜现场配置。
+
+如需重建新版索引，在已初始化的 PowerShell 中运行：
+
+    $env:RAG_GROUNDED = 'true'
+    python build_knowledge.py
+    python check_knowledge.py
+
+新版写入独立目录 chroma_db/feishu-grounded，不覆盖旧索引。回归测试可用 python -m unittest discover -s tests -p test_grounded_answers.py 运行，不调用飞书或 DeepSeek。
+
+验证新版时，仅在允许测试群的隔离实例里启用。不要用同一飞书应用同时运行两个长连接。关闭 RAG_GROUNDED 并重启可切回旧索引。现有管理面板的知识库上传仍指向旧目录，此流程不用于云端发布。
+
 ## 任务检查白名单
 
 被 `@` 的负责人或指定维护者可以直接回复飞书里的 TaskTool「任务检查告警」原卡片。回复同时含有「白名单」和「加」时触发加入，同时含有「白名单」和「去」时触发去除，关键词不分先后（如「白名单麻烦加一下」「请把这个任务从白名单中去掉」）。同时含有「加」和「去」时不执行白名单操作。指令前可 `@` 本机器人。

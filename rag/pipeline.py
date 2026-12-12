@@ -1,6 +1,7 @@
 """Retrieve from the local snapshot, answer with DeepSeek and cite used sources."""
 
 import re
+from urllib.parse import urlsplit
 
 from langchain_core.documents import Document
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
@@ -8,6 +9,8 @@ from langchain_core.retrievers import BaseRetriever
 from langchain_openai import ChatOpenAI
 
 import config
+from rag.grounded import answer_grounded
+from rag.retriever import GroundedRetriever
 
 
 def _format_context(docs: list[Document]) -> tuple[str, dict[str, str]]:
@@ -50,6 +53,18 @@ def get_llm() -> ChatOpenAI:
     )
 
 
+def get_grounded_llm() -> ChatOpenAI:
+    # DeepSeek V4 can spend the entire completion budget on internal reasoning
+    # before writing the small JSON response. This path selects/snips evidence.
+    extra = ({"extra_body": {"thinking": {"type": "disabled"}}}
+             if urlsplit(config.DEEPSEEK_BASE_URL).hostname == "api.deepseek.com"
+             and config.DEEPSEEK_MODEL.startswith("deepseek-v4") else {})
+    return ChatOpenAI(
+        model=config.DEEPSEEK_MODEL, api_key=config.DEEPSEEK_API_KEY, base_url=config.DEEPSEEK_BASE_URL,
+        temperature=0, max_tokens=2400, max_retries=0, timeout=100, **extra,
+    )
+
+
 def _source_links(sources: dict[str, str]) -> str:
     def label(title: str) -> str:
         return re.sub(r"([\\\[\]`*_<>])", r"\\\1", title)
@@ -64,7 +79,14 @@ def user_turn(user_message: str, quoted: str = "") -> str:
     return f"用户回复了这条消息：\n{quoted}\n\n用户说：\n{user_message}"
 
 
-async def rag_answer(user_message: str, history: list[dict], retriever: BaseRetriever, *, quoted: str = "") -> str:
+def with_sources(reply: str, sources: dict[str, str]) -> str:
+    return f"{reply}\n\n来源：{_source_links(sources)}" if sources else reply
+
+
+async def rag_answer(user_message: str, history: list[dict], retriever: BaseRetriever | GroundedRetriever, *, quoted: str = "") -> str:
+    if isinstance(retriever, GroundedRetriever):
+        result = await answer_grounded(user_message, history, retriever, quoted=quoted, get_llm=get_grounded_llm)
+        return with_sources(result.body, result.sources)
     quoted = quoted.strip()
     query = f"{quoted}\n{user_message}" if quoted else user_message
     context, sources = _format_context(await retriever.ainvoke(query))
