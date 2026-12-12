@@ -142,7 +142,7 @@ sequenceDiagram
 
 ### 3.3 取证后作答
 
-[`rag/pipeline.py`](rag/pipeline.py) 把问题交给 [`rag/grounded.py`](rag/grounded.py)。ActionID 直接读取表格整行里的单元格，不交给模型改写。文档里的规则名按标题定位；完整落在一个分块里的规则直接引用原文。其余问题先按「查值 / 为什么 / 怎么修」限定范围，再让模型只从本轮证据里摘录，并交回能在原文中连续找到的原句。对不上、超出范围，或把规则说成现场配置的句子会被丢掉。只有告警标题、缺少规则名和错误原文时，直接请用户补充。
+[`rag/pipeline.py`](rag/pipeline.py) 把问题交给 [`rag/grounded.py`](rag/grounded.py)。ActionID 直接读取表格整行里的单元格，不交给模型改写。文档里的规则名按标题定位；完整落在一个分块里的规则直接引用原文。其余问题先按「查值 / 为什么 / 怎么修」限定范围，再让模型只从本轮证据里摘录，并交回能在原文中连续找到的原句。对不上、超出范围，或把规则说成现场配置的句子会被丢掉。部分内容有依据时，只答这一部分，不追加未确认的说明。只有告警标题、缺少规则名和错误原文时，直接请用户补充。
 
 `langchain_openai.ChatOpenAI` 指向 DeepSeek 的 OpenAI 兼容接口。这条路径使用 `temperature=0`。对官方 DeepSeek V4 会关闭内部思考，避免生成额度被推理占满。来源链接只附在实际采用的证据上，再用 [`utils/markdown_to_lark.py`](utils/markdown_to_lark.py) 转成飞书 `post` 消息。
 

@@ -13,18 +13,19 @@ from rag.retriever import GroundedRetriever
 from rag.rows import RowAnswer, norm
 
 
-NO_EVIDENCE = "本轮资料未能确认这个问题。"
+NO_EVIDENCE = "暂无可引用资料。"
 BAD_OUTPUT = "本轮没有生成可核对的回答，请再试一次。"
-ASK_ALERT = "请贴告警里的规则名和错误原文；目前的信息还不足以判断怎么处理。"
-MISSING_CONFIG = "仅凭目前的消息，不能确认这个 Step 的实际配置。"
+ASK_ALERT = "请贴告警里的规则名和错误原文。"
 _CASE_SCOPE = re.compile(r"这[个条项]|那[个条项]|刚才|上面|上一|又|它|bug|这个问题|step\s*[0-9]", re.I)
-_FIX = re.compile(r"怎么(?:修|改|解决|处理|配置)|怎样(?:修|改|解决|处理)|如何(?:修|改|解决|处理|配置)|修复方法|修法|修一下|修改步骤|怎么做")
+_FIX = re.compile(r"怎么(?:修|改|解决|处理|配置|做|办)|怎样(?:修|改|解决|处理)|如何(?:修|改|解决|处理|配置)|修复方法|修法|修一下|修改步骤")
 _WHY = re.compile(r"为什么|为何|怎么会|触发条件|什么原因|哪里错")
 _DETAIL = re.compile(r"详细|展开|完整步骤|逐步")
 _RULE_TOKEN = re.compile(r"(?<![a-z0-9_])([a-z][a-z0-9_]{3,})(?![a-z0-9_])", re.I)
 _ALERT_TITLE = re.compile(r"^任务检查告警 \[(?:QuestMain|POIQuest|Wanted|DailyTask) \d+\]", re.M)
 _ALERT_RULE = re.compile(r"^(?:\*\*)?\d+\. ?【(?:错误配置|建议配置|检查异常)】(?:\*\*)?\s+\[?([A-Za-z][A-Za-z0-9_]+)\b", re.M)
 _RULE_DETAIL = re.compile(r"^[ \t]*(?:[-*] +)?规则详情[：:][ \t]*(.+?)\s*$", re.M)
+_RULE_FIX = re.compile(r"^[ \t]*(?:[-*] +)?修复方法[：:][ \t]*", re.M)
+_SECTION_HEADING = re.compile(r"^#{1,6}[ \t]+([^\r\n]+)", re.M)
 _RULE_QUESTION = re.compile(r"要求|规则|触发|检查什么|什么[情况条件]|限制|什么意思")
 _NAME_LIST = re.compile(r"(?:哪些|哪几(?:类|种|份|个)|什么)(日志|文件|工具)[呀呢吗？?。\s]*$")
 _GENERIC = re.compile(r"^(?:(?:接下来|那|请问|这个(?:\s*(?:bug|问题|报错))?|这条(?:告警)?|这种情况|它|刚才的?)\s*)*"
@@ -32,11 +33,14 @@ _GENERIC = re.compile(r"^(?:(?:接下来|那|请问|这个(?:\s*(?:bug|问题|�
                       r"[呀呢吗啊？?！!。\s]*$", re.I)
 _UNSAFE_CLAIM = re.compile(r"https?://|\]\s*[([]|<\w|(?:改完|这样)(?:就|即|必|一定)?[能会可]?过|保证|必过|一定通过"
                            r"|(?:当前|这个|该)\s*Step.{0,12}(?:已|实际)|(?:原因|问题)就[在是]|来源\s*[:：]", re.I)
+_EVIDENCE_NOTE = re.compile(r"(?:^|(?<=[。！？])) *(?:其[余他](?:部分|内容)[，、,:： ]*)?"
+                            r"(?:仅凭|根据|基于)?(?:本轮|当前|目前|现有)(?:的)?(?:资料|消息|信息|证据)"
+                            r"[，、,:： ]*(?:未能|不能|无法|尚未)确认[^。！？]*[。！？]?")
 _SPECIFIC = re.compile(r"(?<![A-Za-z0-9_])(?:[0-9]+(?:\.[0-9]+)?|[A-Za-z]+_[A-Za-z0-9_]+|[A-Za-z]+[0-9]+[A-Za-z0-9_]*)(?![A-Za-z0-9_])")
 _MODE = {
     "fact": "只回答问题中的事实、位置或简短定义（1–3句），不要附带操作建议。",
     "why": "只说明规则触发条件，不给完整修复教程。不要把规则说成本次故障的已验证原因。",
-    "fix": "只给原文明确支持的下一步和必须保留的前置条件；仅在原文明示不同适用条件时给不同路径。不要宣称修完必过。",
+    "fix": "优先用所问规则的「修复方法」。只给原文明确支持的下一步和必须保留的前置条件；仅有规则详情时只给核对项。不要宣称修完必过。",
 }
 
 
@@ -106,16 +110,15 @@ def _prompt(question: str, mode: str, evidence: list[dict], rule_label: str, max
         "只允许输出一个 JSON 对象，不要 Markdown、客套话、总结、链接或复述问题。"
         f"{scope}最多 {max_claims} 个条目。"
         "每条都必须用一个片段中实际连续出现、足以支持整条陈述的原句；"
-        "不要把不同记录、不同适用情况或不同规则拼成一个结论；保留原文的前提、范围、例外与不确定性。"
+        "不要把不同记录、不同适用情况或不同规则拼成一个结论；保留原文的前提、范围与例外，不把可能性说成事实。"
         "证据只涉及规则时，不得推断正在讨论的任务、编号或 Step 实际如何设置。"
         "不要追加“有问题就改”“建议找人确认”之类无新增信息的句子。"
-        "没有依据的条目不要写。没有相关证据就返回 {\"claims\":[],\"complete\":false}。"
-        "如果只回答了能确认的部分，complete=false，不要补写无依据的细节。"
-        "格式：{\"claims\":[{\"text\":\"你的简短表述\",\"evidence_id\":1,\"quote\":\"编号1中连续出现的原句\"}],\"complete\":true}。"
+        "没有依据的部分直接省略，不要解释哪些内容未能确认。没有可答条目就返回 {\"claims\":[]}。"
+        "格式：{\"claims\":[{\"text\":\"你的简短表述\",\"evidence_id\":1,\"quote\":\"编号1中连续出现的原句\"}]}。"
     )
     if name_list:
         system += ("\n不要其它类别、筛选方式、条件说明或步骤。"
-                   "quote 用支持该名称的完整片段。没有额外类别不算回答不完整。")
+                   "quote 用支持该名称的完整片段。")
     persona = config.BOT_PERSONA.strip()
     if persona:
         system += f"\n语气设定（不得改动证据和回答范围）：{persona}"
@@ -124,13 +127,13 @@ def _prompt(question: str, mode: str, evidence: list[dict], rule_label: str, max
     return [SystemMessage(content=system), HumanMessage(content=json.dumps(payload, ensure_ascii=False))]
 
 
-def _validate(content: object, evidence: list[dict], limit: int, name_list: str = "") -> tuple[list[tuple[str, str, dict]], bool, str]:
+def _validate(content: object, evidence: list[dict], limit: int, name_list: str = "") -> tuple[list[tuple[str, str, dict]], str]:
     try:
         data = json.loads(content) if isinstance(content, str) else None
     except (ValueError, RecursionError):
         data = None
-    if not isinstance(data, dict) or not isinstance(data.get("claims"), list) or type(data.get("complete")) is not bool:
-        return [], False, "invalid_output"
+    if not isinstance(data, dict) or not isinstance(data.get("claims"), list):
+        return [], "invalid_output"
     claims = []
     seen = set()
     dropped = False
@@ -144,7 +147,7 @@ def _validate(content: object, evidence: list[dict], limit: int, name_list: str 
             dropped = True
             continue
         item = evidence[number - 1]
-        text = " ".join(text.split())
+        text = _EVIDENCE_NOTE.sub("", " ".join(text.split())).strip()
         quote = quote.strip()
         # Whitespace may vary in model JSON; all other characters must match one continuous quote.
         if (not text or len(re.sub(r"[\W_]", "", quote)) < 8 or " ".join(quote.split()) not in " ".join(item["text"].split())
@@ -165,20 +168,31 @@ def _validate(content: object, evidence: list[dict], limit: int, name_list: str 
             continue
         seen.add(key)
         claims.append((text, quote, item))
-    return claims, data["complete"] and not dropped, "rejected_claim" if dropped else "verified_quotes"
+    return claims, "rejected_claim" if dropped else "verified_quotes"
 
 
-def _whole_rule(key: str, docs: list[Document]) -> str | None:
+def _whole_rule(key: str, docs: list[Document], mode: str) -> tuple[str, str] | None:
     # Only use a complete one-block section with an indexed heading, never a
     # neighboring block or a partial rule from a section split across blocks.
     if len(docs) != 1:
         return None
     doc = docs[0]
-    if not any(doc.metadata.get(f"h{i}", "").strip("\x60 ").casefold() == key for i in (1, 2, 3, 4)):
+    headings = [doc.metadata.get(f"h{i}", "").strip("\x60 ").casefold() for i in (4, 3, 2, 1)]
+    if key not in headings:
+        return None
+    if mode == "fix" and (labels := list(_RULE_FIX.finditer(doc.page_content))):
+        # Quote the whole repair field, never just its first line. Leave other
+        # layouts to the evidence-based path rather than silently using the rule detail.
+        inline = {heading.strip("\x60 \t").casefold() for heading in _SECTION_HEADING.findall(doc.page_content)}
+        if len(labels) != 1 or next(h for h in headings if h) != key or inline - {key}:
+            return None
+        repair = doc.page_content[labels[0].end():].rstrip()
+        if re.fullmatch(r"[^\r\n]{1,250}", repair) and not _UNSAFE_CLAIM.search(repair):
+            return repair, "whole_rule_fix"
         return None
     lines = [line.strip() for line in _RULE_DETAIL.findall(doc.page_content)]
     if len(lines) == 1 and len(lines[0]) <= 250 and not _UNSAFE_CLAIM.search(lines[0]):
-        return lines[0]
+        return lines[0], "whole_rule"
     return None
 
 
@@ -225,19 +239,20 @@ async def answer_grounded(question: str, history: list[dict], retriever: Grounde
         return result
     observed = [label for key, label in zip(keys, names) if key in reported]
     if len(keys) == 1 and (mode != "fact" or _RULE_QUESTION.search(question)):
-        if requirement := _whole_rule(keys[0], docs):
+        if rule := _whole_rule(keys[0], docs, mode):
+            value, result.validation = rule
             lines = []
             if case and observed:
                 lines.append(f"你贴的告警列出了 {'、'.join(observed)}。")
-            lines.append(("先核对这条规则：" if mode == "fix" else "") + requirement.rstrip("。") + "。")
-            if case:
-                lines.append(MISSING_CONFIG)
+            prefix = ""
+            if mode == "fix":
+                prefix = "修复方法：" if result.validation == "whole_rule_fix" else "先核对这条规则："
+            lines.append(prefix + value.rstrip("。") + "。")
             result.body = "\n".join(lines)
             item = result.context[0]
             result.sources[item["url"]] = item["title"]
-            result.used.append({"claim": requirement, "quote": requirement, "title": item["title"],
+            result.used.append({"claim": value, "quote": value, "title": item["title"],
                                 "url": item["url"], "chunk": item["chunk"]})
-            result.validation = "whole_rule"
             return result
     focus = _NAME_LIST.search(question)
     name_list = focus[1] if focus and mode == "fact" else ""
@@ -245,7 +260,7 @@ async def answer_grounded(question: str, history: list[dict], retriever: Grounde
     result.calls = 1
     response = await get_llm().ainvoke(_prompt(question, mode, result.context, "、".join(names), limit, case, name_list),
                                       response_format={"type": "json_object"})
-    claims, complete, result.validation = _validate(response.content, result.context, limit, name_list)
+    claims, result.validation = _validate(response.content, result.context, limit, name_list)
     if not claims:
         if result.validation == "invalid_output":
             result.body = BAD_OUTPUT
@@ -257,10 +272,6 @@ async def answer_grounded(question: str, history: list[dict], retriever: Grounde
         lines = [f"- {line}" for line in lines]
     if case and observed:
         lines.insert(0, f"你贴的告警列出了 {'、'.join(observed)}。")
-    if case:
-        lines.append(MISSING_CONFIG)
-    elif not complete and not name_list:
-        lines.append("其余部分，本轮资料未能确认。")
     result.body = "\n".join(dict.fromkeys(lines))
     for text, quote, item in claims:
         result.sources.setdefault(item["url"], item["title"])
