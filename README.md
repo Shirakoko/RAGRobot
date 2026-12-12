@@ -67,7 +67,9 @@ Windows 须已信任该服务器的 SSH 主机指纹，且 SSH 登录用户可�
 
 等当前白名单操作回执发完、停止云端机器人，然后在管理面板点「上传机器人代码」。上传成功后可用面板启动远端机器人。代码上传不依赖该服务，也不会自动停机或开机。
 
-脚本打包本机工作区里的 `bot.py`、`config.py`、`build_knowledge.py`、`check_knowledge.py`，以及 `rag/`、`utils/`、`document_actions/` 下未被 Git 忽略的新增 Python 文件和已跟踪的 Python 文件。**不用先提交**；同名云端文件不同就会被本机版本覆盖。上传前后都检查 Python 语法，替换前把旧文件备份到云端 `/opt/sptaskrobot/.python-code-backups/`。本机删除的源码不会自动从云端删除；如有文件改名或删除，需要另外处理旧文件。
+脚本以本机工作区为准，全量同步这部分 Python 源码：`bot.py`、`config.py`、`build_knowledge.py`、`check_knowledge.py`，以及 `rag/`、`utils/`、`document_actions/` 下符合 Python 模块命名规则的 `.py` 文件。已跟踪文件和未被 Git 忽略的新增文件都会打包，**不用先提交**。云端在这个范围内、本机包里没有的普通 `.py` 文件会被移除，包括改名前的旧文件和仅在云端添加的源码；不会跟随符号链接。
+
+上传前后都检查 Python 语法。脚本会先把要覆盖和移除的旧文件备份到云端 `/opt/sptaskrobot/.python-code-backups/`，应用时失败则回滚已执行的变更。成功后输出新增、修改、删除数量和被删除的路径。
 
 此脚本不上传知识库、`.env`、`local_state/`、`.venv` 或 `requirements.txt`，也不安装依赖。不要在上传期间启动机器人。只想本机校验、不连接服务器时，在项目目录运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\deploy\upload_python.ps1 -CheckOnly`。
 

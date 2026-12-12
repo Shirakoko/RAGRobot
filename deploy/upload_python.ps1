@@ -20,12 +20,17 @@ try {
         throw 'The local .venv is missing. Set up the robot locally before uploading.'
     }
 
-    $files = @(git.exe -c core.quotePath=false -C $repo ls-files --cached --others --exclude-standard -- bot.py config.py build_knowledge.py check_knowledge.py rag/ utils/ document_actions/)
+    $listed = @(git.exe -c core.quotePath=false -C $repo ls-files -t --cached --others --exclude-standard -- bot.py config.py build_knowledge.py check_knowledge.py rag/ utils/ document_actions/)
     if ($LASTEXITCODE -ne 0) { throw 'Could not list the local Python files with Git.' }
-    $files = @($files | Where-Object {
-        $_ -cmatch '^(?:bot\.py|config\.py|build_knowledge\.py|check_knowledge\.py|(?:rag|utils|document_actions)/(?:[A-Za-z_][A-Za-z_0-9]*/)*[A-Za-z_][A-Za-z_0-9]*\.py)$' -and
-        (Test-Path -LiteralPath (Join-Path $repo $_) -PathType Leaf)
-    } | Sort-Object -Unique)
+    $sourcePattern = '^(?:bot\.py|config\.py|build_knowledge\.py|check_knowledge\.py|(?:rag|utils|document_actions)/(?:[A-Za-z_][A-Za-z_0-9]*/)*[A-Za-z_][A-Za-z_0-9]*\.py)$'
+    $files = @(foreach ($entry in $listed) {
+        $file = $entry.Substring(2)
+        if ($file -cnotmatch $sourcePattern) { continue }
+        # A sparse checkout must not be mistaken for a full source snapshot.
+        if ($entry.StartsWith('S ')) { throw "Cannot mirror a partial checkout: $file is marked skip-worktree." }
+        if (Test-Path -LiteralPath (Join-Path $repo $file) -PathType Leaf) { $file }
+    })
+    $files = @($files | Sort-Object -Unique -CaseSensitive)
     if (-not $files.Count) { throw 'No eligible Python files were found.' }
 
     $id = [guid]::NewGuid().ToString('N')
@@ -56,7 +61,7 @@ try {
     & scp.exe @sshOptions $bundle "${Server}:$remoteBundle"
     if ($LASTEXITCODE -ne 0) { throw 'Archive upload failed. Live code has not been changed.' }
 
-    Write-Host '[3/3] Checking the cloud bot is stopped, then backing up and applying the code...'
+    Write-Host '[3/3] Checking the cloud bot is stopped, then backing up and mirroring the code...'
     $encoded = [Convert]::ToBase64String([IO.File]::ReadAllBytes($helper))
     $command = "printf '%s' '$encoded' | base64 -d | /opt/sptaskrobot/.venv/bin/python -B - --apply '$remoteBundle'"
     & ssh.exe @sshOptions $Server $command

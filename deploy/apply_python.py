@@ -1,4 +1,4 @@
-"""Validate and install an allowlisted Python package without starting the bot."""
+"""Validate and mirror allowlisted Python source files without starting the bot."""
 
 import argparse
 import os
@@ -13,10 +13,12 @@ import tempfile
 
 
 ROOT = Path("/opt/sptaskrobot")
+SOURCE_FILES = ("bot.py", "config.py", "build_knowledge.py", "check_knowledge.py")
+SOURCE_DIRS = ("rag", "utils", "document_actions")
+IDENTIFIER = r"[A-Za-z_][A-Za-z_0-9]*"
 ALLOWED = re.compile(
-    r"(?:bot\.py|config\.py|build_knowledge\.py|check_knowledge\.py|"
-    r"(?:rag|utils|document_actions)/(?:[A-Za-z_][A-Za-z_0-9]*/)*"
-    r"[A-Za-z_][A-Za-z_0-9]*\.py)"
+    rf"(?:{'|'.join(map(re.escape, SOURCE_FILES))}|"
+    rf"(?:{'|'.join(SOURCE_DIRS)})/(?:{IDENTIFIER}/)*{IDENTIFIER}\.py)"
 )
 UPLOAD_NAME = re.compile(r"\.python-upload-[0-9a-f]{32}\.tar\.gz")
 
@@ -89,10 +91,37 @@ def destinations(root, files):
     return changed
 
 
+def deployed_sources(root):
+    """List ordinary files in the upload scope without following symlinks."""
+    sources = set()
+    for name in SOURCE_FILES:
+        path = root / name
+        if not path.is_symlink() and path.is_file():
+            sources.add(name)
+
+    pending = []
+    for name in SOURCE_DIRS:
+        path = root / name
+        if not path.is_symlink() and path.is_dir():
+            pending.append(path)
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                path = Path(entry.path)
+                if re.fullmatch(IDENTIFIER, entry.name) and entry.is_dir(follow_symlinks=False):
+                    pending.append(path)
+                elif entry.is_file(follow_symlinks=False):
+                    name = path.relative_to(root).as_posix()
+                    if ALLOWED.fullmatch(name):
+                        sources.add(name)
+    return sources
+
+
 def apply_files(root, files):
     changed = destinations(root, files)
-    if not changed:
-        return 0, None
+    removed = sorted(deployed_sources(root) - files.keys())
+    if not changed and not removed:
+        return 0, 0, [], None
 
     backups = root / ".python-code-backups"
     if backups.is_symlink():
@@ -100,21 +129,29 @@ def apply_files(root, files):
     backups.mkdir(mode=0o700, exist_ok=True)
     backup = Path(tempfile.mkdtemp(prefix="code-", dir=backups))
     applied = []
+    updated = 0
+    changes = {**changed, **dict.fromkeys(removed)}  # None marks a deletion.
     with tempfile.TemporaryDirectory(prefix=".python-stage-", dir=root) as tmp:
         stage = Path(tmp)
-        for name, payload in changed.items():
+        for name, payload in changes.items():
             dest, saved, staged = root / name, backup / name, stage / name
             staged.parent.mkdir(parents=True, exist_ok=True)
-            staged.write_bytes(payload)
-            if dest.exists():
+            if payload is not None:
+                staged.write_bytes(payload)
+            if payload is None or dest.exists():
                 saved.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(dest, saved)
-                staged.chmod(stat.S_IMODE(dest.stat().st_mode))
+                if payload is not None:
+                    staged.chmod(stat.S_IMODE(saved.stat().st_mode))
+                    updated += 1
         try:
-            for name in changed:
+            for name, payload in changes.items():
                 dest = root / name
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(stage / name, dest)
+                if payload is None:
+                    dest.unlink()
+                else:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(stage / name, dest)
                 applied.append(name)
         except OSError as exc:
             failed = []
@@ -132,7 +169,7 @@ def apply_files(root, files):
             if failed:
                 raise RuntimeError(f"Rollback needs attention: {', '.join(failed)}. Backup: {backup}") from exc
             raise RuntimeError(f"Update failed; changes rolled back. Backup: {backup}. {exc}") from exc
-    return len(changed), backup
+    return len(changed) - updated, updated, removed, backup
 
 
 def apply_archive(bundle):
@@ -151,9 +188,11 @@ def apply_archive(bundle):
             except BlockingIOError as exc:
                 raise RuntimeError("A code or knowledge upload is already in progress.") from exc
             ensure_bot_stopped(ROOT)
-            count, backup = apply_files(ROOT, files)
-        if count:
-            print(f"Updated {count} Python files. Backup: {backup}")
+            added, updated, removed, backup = apply_files(ROOT, files)
+        if backup is not None:
+            print(f"Python files: {added} added, {updated} updated, {len(removed)} removed. Backup: {backup}")
+            for name in removed:
+                print(f"Removed: {name}")
         else:
             print("Cloud Python files already match the local package.")
     finally:

@@ -44,19 +44,67 @@ class CodeUploadTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Unexpected or duplicate"):
                     apply_python.read_bundle(self.bundle)
 
-    def test_only_replaces_changed_source_and_backs_it_up(self):
+    def test_mirrors_source_snapshot_and_preserves_out_of_scope_files(self):
         (self.root / "bot.py").write_bytes(b"old\n")
         (self.root / "config.py").write_bytes(b"same\n")
-        (self.root / ".env").write_bytes(b"untouched\n")
-        files = {"bot.py": b"new\n", "config.py": b"same\n", "rag/new.py": b""}
-        count, backup = apply_python.apply_files(self.root, files)
-        self.assertEqual(count, 2)
+        (self.root / "check_knowledge.py").write_bytes(b"obsolete\n")
+        (self.root / "rag/nested").mkdir(parents=True)
+        (self.root / "rag/nested/old.py").write_bytes(b"renamed\n")
+        untouched = [".env", "requirements.txt", ".venv/lib/library.py", "local_state/keep.py",
+                     "chroma_db/keep.py", "deploy/keep.py", "rag/nested/notes.txt", "rag/not-a-package/keep.py"]
+        for name in untouched:
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"untouched\n")
+
+        files = {"bot.py": b"new\n", "config.py": b"same\n", "rag/nested/new.py": b"renamed\n"}
+        added, updated, removed, backup = apply_python.apply_files(self.root, files)
+
+        self.assertEqual((added, updated), (1, 1))
+        self.assertEqual(removed, ["check_knowledge.py", "rag/nested/old.py"])
         self.assertEqual((backup / "bot.py").read_bytes(), b"old\n")
+        self.assertEqual((backup / "check_knowledge.py").read_bytes(), b"obsolete\n")
+        self.assertEqual((backup / "rag/nested/old.py").read_bytes(), b"renamed\n")
         self.assertFalse((backup / "config.py").exists())
         self.assertEqual((self.root / "bot.py").read_bytes(), b"new\n")
-        self.assertEqual((self.root / ".env").read_bytes(), b"untouched\n")
-        self.assertTrue((self.root / "rag/new.py").is_file())
-        self.assertEqual(apply_python.apply_files(self.root, files), (0, None))
+        self.assertEqual((self.root / "rag/nested/new.py").read_bytes(), b"renamed\n")
+        for name in removed:
+            self.assertFalse((self.root / name).exists())
+        for name in untouched:
+            self.assertEqual((self.root / name).read_bytes(), b"untouched\n", name)
+        self.assertEqual(apply_python.apply_files(self.root, files), (0, 0, [], None))
+
+    def test_applies_deletion_only_snapshot(self):
+        files = {"bot.py": b"", "config.py": b""}
+        for name, data in files.items():
+            (self.root / name).write_bytes(data)
+        (self.root / "build_knowledge.py").write_bytes(b"obsolete\n")
+
+        added, updated, removed, backup = apply_python.apply_files(self.root, files)
+
+        self.assertEqual((added, updated, removed), (0, 0, ["build_knowledge.py"]))
+        self.assertFalse((self.root / "build_knowledge.py").exists())
+        self.assertEqual((backup / "build_knowledge.py").read_bytes(), b"obsolete\n")
+
+    def test_does_not_follow_remote_symlinks(self):
+        (self.root / "rag").mkdir()
+        outside = self.root / "local_state"
+        outside.mkdir()
+        target = outside / "keep.py"
+        target.write_bytes(b"untouched\n")
+        file_link = self.root / "rag/linked.py"
+        dir_link = self.root / "rag/linked_package"
+        try:
+            file_link.symlink_to(target)
+            dir_link.symlink_to(outside, target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(f"Cannot create symlinks: {exc}")
+
+        files = {"bot.py": b"", "config.py": b""}
+        self.assertEqual(apply_python.apply_files(self.root, files)[:3], (2, 0, []))
+        self.assertTrue(file_link.is_symlink())
+        self.assertTrue(dir_link.is_symlink())
+        self.assertEqual(target.read_bytes(), b"untouched\n")
 
     def test_rolls_back_partially_applied_update(self):
         (self.root / "bot.py").write_bytes(b"old\n")
@@ -75,6 +123,32 @@ class CodeUploadTests(unittest.TestCase):
         self.assertEqual((self.root / "bot.py").read_bytes(), b"old\n")
         self.assertEqual((self.root / "config.py").read_bytes(), b"old_config\n")
         self.assertFalse((self.root / "rag/new.py").exists())
+
+    def test_rolls_back_writes_and_deletions_when_a_deletion_fails(self):
+        (self.root / "bot.py").write_bytes(b"old\n")
+        (self.root / "config.py").write_bytes(b"same\n")
+        (self.root / "rag/nested").mkdir(parents=True)
+        first = self.root / "rag/nested/first.py"
+        second = self.root / "rag/nested/second.py"
+        first.write_bytes(b"first\n")
+        second.write_bytes(b"second\n")
+        files = {"bot.py": b"new\n", "config.py": b"same\n", "utils/new.py": b""}
+        unlink = Path.unlink
+
+        def fail_at_second(path, *args, **kwargs):
+            if path == second:
+                self.assertFalse(first.exists())
+                raise OSError("simulated deletion failure")
+            return unlink(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", fail_at_second):
+            with self.assertRaisesRegex(RuntimeError, "rolled back"):
+                apply_python.apply_files(self.root, files)
+
+        self.assertEqual(first.read_bytes(), b"first\n")
+        self.assertEqual(second.read_bytes(), b"second\n")
+        self.assertEqual((self.root / "bot.py").read_bytes(), b"old\n")
+        self.assertFalse((self.root / "utils/new.py").exists())
 
     def test_refuses_active_service(self):
         with patch.object(apply_python.subprocess, "run") as systemctl:

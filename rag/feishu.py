@@ -18,6 +18,7 @@ from lark_oapi.core.enum import AccessTokenType, HttpMethod
 from lark_oapi.core.exception import ObtainAccessTokenException
 from lark_oapi.core.model import BaseRequest
 from requests import RequestException
+from rag.rows import SheetDocument
 
 
 @dataclass(frozen=True)
@@ -199,7 +200,7 @@ class FeishuDocs:
                 continue
             tab_title = _one_line(tab.title or "") or "工作表"
             label = f"{title} · {tab_title}"
-            result.append(Document(
+            result.append(SheetDocument(grid=records,
                 page_content=f"# {label}\n\n{_render_sheet_rows(records)}",
                 metadata={"source": f"feishu/sheets/{token}/{tab.sheet_id}.md", "title": label,
                           "url": f"{link.url.split('?', 1)[0]}?sheet={tab.sheet_id}"},
