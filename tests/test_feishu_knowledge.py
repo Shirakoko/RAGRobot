@@ -1,4 +1,3 @@
-import asyncio
 import json
 import subprocess
 import sys
@@ -6,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import Mock, patch
 
 from langchain_core.documents import Document
 from lark_oapi.api.docx.v1 import Block
@@ -16,7 +15,6 @@ import bot
 import build_knowledge
 import config
 from rag.feishu import FeishuDocs, FeishuError, SourceLink, load_sources, sources_digest
-from rag.pipeline import rag_answer
 from rag.retriever import build_retriever
 from rag.store import SnapshotStore, build_snapshot, read_chunks
 
@@ -192,7 +190,7 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(len(self.store.client.list_collections()), 1)
         for hybrid in (False, True):
             with patch.object(config, "USE_HYBRID", hybrid), patch.object(config, "RAG_TOP_K", 10):
-                retriever = build_retriever(collection, snapshot.count, embed_query=lambda _: [1.0, 0.0])
+                retriever = build_retriever(collection, snapshot.count, embed_query=lambda _: [1.0, 0.0]).semantic
                 if hybrid:
                     bm25_hits = retriever.retrievers[1].invoke("新版资料")
                     self.assertIn("新版资料", bm25_hits[0].page_content)
@@ -220,7 +218,7 @@ class SnapshotTests(unittest.TestCase):
         empty, _ = self.build([])
         embed = Mock(side_effect=AssertionError("Empty index should not embed"))
         retriever = build_retriever(self.store.open(empty), empty.count, embed_query=embed)
-        self.assertEqual(retriever.invoke("anything"), [])
+        self.assertEqual(retriever.semantic.invoke("anything"), [])
 
     def test_published_index_reopens_in_new_process(self):
         self.build([doc("A", "跨进程索引验证")])
@@ -254,13 +252,11 @@ class SnapshotTests(unittest.TestCase):
         current, stats = self.build(documents, sources_digest([picked]))
         self.assertEqual((stats["移除"], stats["复用向量"]), (1, 1))
         self.embed.assert_not_called()
-        collection = self.store.open(current)
-        llm = NS(ainvoke=AsyncMock(return_value=NS(content="每周三", usage_metadata=None)))
-        with patch.object(config, "USE_HYBRID", True), patch("rag.pipeline.get_llm", return_value=llm):
-            retriever = build_retriever(collection, current.count, embed_query=lambda _: [1.0, 0.0])
-            reply = asyncio.run(rag_answer("巡检什么时候？", [], retriever))
-        self.assertIn(picked.url, reply)
-        self.assertNotIn("附表内容", llm.ainvoke.call_args.args[0][0].content)
+        chunks = read_chunks(self.store.open(current))
+        self.assertTrue(chunks)
+        self.assertTrue(all(chunk.metadata["url"] == picked.url for chunk in chunks))
+        self.assertTrue(any("每周三" in chunk.page_content for chunk in chunks))
+        self.assertFalse(any("附表内容" in chunk.page_content for chunk in chunks))
 
     def test_build_entrypoint_omits_revoked_text_and_preserves_snapshot_on_outage(self):
         source_file = self.path / "sources.json"
@@ -334,19 +330,6 @@ class BotTests(unittest.TestCase):
                 self.assertIn(expected, args[2])
         enabled.enqueue.assert_not_called()
         different_group.enqueue.assert_not_called()
-
-    def test_answer_cites_only_context_and_skips_model_for_empty_context(self):
-        first, second = doc("A", "短文档"), doc("B", "其他内容" * 100)
-        retriever = NS(ainvoke=AsyncMock(return_value=[first, second, first]))
-        llm = NS(ainvoke=AsyncMock(return_value=NS(content="答案", usage_metadata=None)))
-        with patch("rag.pipeline.get_llm", return_value=llm), patch.object(config, "RAG_CONTEXT_MAX_CHARS", 100):
-            reply = asyncio.run(rag_answer("问题", [], retriever))
-        self.assertEqual(reply.count(first.metadata["url"]), 1)
-        self.assertNotIn(second.metadata["url"], reply)
-        self.assertNotIn("其他内容", llm.ainvoke.call_args.args[0][0].content)
-        with patch("rag.pipeline.get_llm", side_effect=AssertionError("must not call DeepSeek")):
-            retriever.ainvoke.return_value = []
-            self.assertIn("没有可用", asyncio.run(rag_answer("问题", [], retriever)))
 
     def test_group_allowlist_rejects_dms_other_groups_and_empty_configuration(self):
         def event(chat_id, kind):

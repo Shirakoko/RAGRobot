@@ -35,7 +35,7 @@ hf download BAAI/bge-large-zh-v1.5 --local-dir bge-large-zh-v1.5
 ## 手工更新
 
 1. 停止正在运行的 Bot。按需要修改飞书正文或调整链接清单。
-2. 在管理面板点「构建本地知识库」，或在已初始化的环境执行 `python build_knowledge.py`。脚本重新检查链接并取正文，未变更的正文复用向量；可用 `--force` 强制重算。同步不使用 DeepSeek。
+2. 在管理面板点「构建本地知识库」，或在已初始化的环境执行 `python build_knowledge.py`。脚本重新检查链接并取正文，未变更的正文复用向量；可用 `--force` 强制重算。同步不使用 DeepSeek。旧格式索引不能继续使用，需要重新构建后再启动。
 3. 查看新增、更新、移除、跳过摘要，按需用 `python check_knowledge.py` 检查本地索引。要跑本机 Bot，运行 `tools/本机启动机器人.bat`。如果索引与当前清单不匹配，Bot 拒绝启动。
 
 退出码 `0` 表示成功，`2` 表示已发布但有文档跳过，`1` 表示未发布。单篇读取失败时，其旧正文不会纳入新版本；全局故障时保留上次版本。若这次更新目的是删除或撤回文档，构建失败后先不要启动 Bot；应确认新索引发布成功。若需清空知识库，显式保存 `{"urls": []}` 并构建。不要同时运行多个构建进程，也不要在 Bot 运行时构建。
@@ -72,20 +72,6 @@ Windows 须已信任该服务器的 SSH 主机指纹，且 SSH 登录用户可�
 上传前后都检查 Python 语法。脚本会先把要覆盖和移除的旧文件备份到云端 `/opt/sptaskrobot/.python-code-backups/`，应用时失败则回滚已执行的变更。成功后输出新增、修改、删除数量和被删除的路径。
 
 此脚本不上传知识库、`.env`、`local_state/`、`.venv` 或 `requirements.txt`，也不安装依赖。不要在上传期间启动机器人。只想本机校验、不连接服务器时，在项目目录运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\deploy\upload_python.ps1 -CheckOnly`。
-
-## 本地试验：有证据的简短问答
-
-默认仍用旧回答和旧索引。新版按 ActionID 查整行，直接返回所在单元格的值；普通文档问答只引用本轮原文，输出范围随「查值 / 为什么 / 怎么修」而变。完整的已命名规则直接引用原条件；只有告警标题就请用户贴规则和错误原文，不猜现场配置。
-
-如需重建新版索引，在已初始化的 PowerShell 中运行：
-
-    $env:RAG_GROUNDED = 'true'
-    python build_knowledge.py
-    python check_knowledge.py
-
-新版写入独立目录 chroma_db/feishu-grounded，不覆盖旧索引。回归测试可用 python -m unittest discover -s tests -p test_grounded_answers.py 运行，不调用飞书或 DeepSeek。
-
-验证新版时，仅在允许测试群的隔离实例里启用。不要用同一飞书应用同时运行两个长连接。关闭 RAG_GROUNDED 并重启可切回旧索引。现有管理面板的知识库上传仍指向旧目录，此流程不用于云端发布。
 
 ## 任务检查白名单
 

@@ -91,16 +91,16 @@ class GroundedRetriever:
         return await self.semantic.ainvoke(query)
 
 
-def build_retriever(collection, count: int, *, embed_query=None, grounded: bool = False) -> BaseRetriever | GroundedRetriever:
-    pool_size = max(1, config.RAG_TOP_K) * 3 if grounded else None
+def build_retriever(collection, count: int, *, embed_query=None) -> GroundedRetriever:
+    pool_size = max(1, config.RAG_TOP_K) * 3
     vector = _VectorRetriever(
         collection=collection, count=count,
         embed_query=embed_query or (lambda query: get_embeddings().embed_query(query)),
         pool_size=pool_size if config.USE_HYBRID else None,
     )
-    documents = read_chunks(collection) if count and (grounded or config.USE_HYBRID) else []
+    documents = read_chunks(collection) if count else []
     if not config.USE_HYBRID or not count:
-        return GroundedRetriever.create(vector, documents) if grounded else vector
+        return GroundedRetriever.create(vector, documents)
 
     import jieba
     from rank_bm25 import BM25L
@@ -111,6 +111,5 @@ def build_retriever(collection, count: int, *, embed_query=None, grounded: bool 
     # BM25L keeps positive scores for exact hits even with very small corpora.
     bm25 = _KeywordRetriever(index=BM25L([tokenize(doc.page_content) for doc in documents]),
                              documents=documents, tokenize=tokenize, pool_size=pool_size)
-    weight = 0.5 if grounded else config.HYBRID_VECTOR_WEIGHT
-    ensemble = _SimpleEnsembleRetriever(retrievers=[vector, bm25], weights=[weight, 1 - weight])
-    return GroundedRetriever.create(ensemble, documents) if grounded else ensemble
+    ensemble = _SimpleEnsembleRetriever(retrievers=[vector, bm25], weights=[0.5, 0.5])
+    return GroundedRetriever.create(ensemble, documents)

@@ -24,7 +24,6 @@ EMBEDDING_MODEL_PATH = os.getenv("EMBEDDING_MODEL_PATH", "").strip()
 RAG_TOP_K = int(os.getenv("RAG_TOP_K", "5"))
 RAG_CONTEXT_MAX_CHARS = int(os.getenv("RAG_CONTEXT_MAX_CHARS", "6000"))
 USE_HYBRID = os.getenv("USE_HYBRID", "false").lower() == "true"
-HYBRID_VECTOR_WEIGHT = float(os.getenv("HYBRID_VECTOR_WEIGHT", "0.6"))
 
 # 对话
 MAX_HISTORY_TURNS = int(os.getenv("MAX_HISTORY_TURNS", "10"))
@@ -41,5 +40,4 @@ ALLOWED_CHAT_IDS: set[str] = set(
 # 路径
 BASE_DIR = Path(__file__).parent
 FEISHU_SOURCES_FILE = BASE_DIR / "feishu_sources.json"
-RAG_GROUNDED = os.getenv("RAG_GROUNDED", "false").strip().lower() == "true"
-FEISHU_INDEX_DIR = BASE_DIR / "chroma_db" / ("feishu-grounded" if RAG_GROUNDED else "feishu")
+FEISHU_INDEX_DIR = BASE_DIR / "chroma_db" / "feishu"

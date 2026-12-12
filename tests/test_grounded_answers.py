@@ -63,27 +63,25 @@ class TableTests(unittest.TestCase):
                 self.assertIn(expected, result.body)
                 self.assertEqual([entry[-1] for entry in result.evidence], values)
 
-    def test_v2_snapshot_preserves_and_refreshes_rows_without_changing_v1(self):
+    def test_snapshot_preserves_and_refreshes_rows(self):
         with tempfile.TemporaryDirectory() as directory, ExitStack() as resources:
-            one, two = [SnapshotStore(Path(directory) / f"v{v}", version=v) for v in (1, 2)]
-            for store in (one, two):
-                resources.callback(lambda store=store: store._client and store._client._system.stop())
-            def build(store, doc):
+            store = SnapshotStore(Path(directory) / "index")
+            resources.callback(lambda: store._client and store._client._system.stop())
+
+            def build(doc):
                 return build_snapshot(store, [doc], "sources", "model", lambda texts: [[1.0, 0.0] for _ in texts])[0]
 
             def lookup(snapshot):
-                return build_retriever(two.open(snapshot), snapshot.count, grounded=True).table.answer(
+                return build_retriever(store.open(snapshot), snapshot.count).table.answer(
                     "客户端 Action 47 的存档字段是什么？", [])
 
             doc = client()
-            old = build(one, doc)
             with patch.object(config, "USE_HYBRID", False):
-                result = lookup(build(two, doc))
+                result = lookup(build(doc))
                 self.assertGreater(len(result.evidence[0][0].page_content), 600)
                 self.assertIn("不可用", result.body)
                 del doc.grid[34][7]
-                self.assertIn("空白", lookup(build(two, doc)).body)
-            self.assertEqual(one.active(), old)
+                self.assertIn("空白", lookup(build(doc)).body)
 
 
 class GroundedTests(unittest.IsolatedAsyncioTestCase):

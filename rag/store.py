@@ -14,11 +14,10 @@ from uuid import uuid4
 import chromadb
 from langchain_core.documents import Document
 
-import config
 from rag.rows import SheetDocument, row_documents
 from rag.splitter import split_document
 
-FORMAT_VERSION = 1  # Bump when splitting or embedding preparation changes.
+FORMAT_VERSION = 2  # Sheet rows keep their cells; document chunks keep heading metadata.
 COLLECTION = re.compile(r"knowledge_feishu_[a-f0-9]{32}")
 BATCH_SIZE = 128
 
@@ -44,9 +43,9 @@ class Snapshot:
 
 
 class SnapshotStore:
-    def __init__(self, directory: Path, *, version: int | None = None):
+    def __init__(self, directory: Path):
         self.directory = directory
-        self.version = version if version is not None else (2 if config.RAG_GROUNDED else FORMAT_VERSION)
+        self.version = FORMAT_VERSION
         self.pointer = directory / "active.json"
         self._client = None
 
@@ -74,10 +73,9 @@ class SnapshotStore:
 
     def open_active(self, sources_digest: str, embedding_model: str) -> tuple[Snapshot, Any]:
         snapshot = self.active()
-        if (
-            snapshot is None or snapshot.version != self.version
-            or snapshot.sources_digest != sources_digest or snapshot.embedding_model != embedding_model
-        ):
+        if snapshot is None or snapshot.version != self.version:
+            raise ValueError("没有与当前索引格式匹配的知识库，请先运行构建知识库脚本。")
+        if snapshot.sources_digest != sources_digest or snapshot.embedding_model != embedding_model:
             raise ValueError("没有与当前飞书链接清单和模型匹配的索引，请先运行构建知识库脚本。")
         collection = self.open(snapshot)
         if collection.count() != snapshot.count:
@@ -145,8 +143,8 @@ def _copy_source(target, original, source: str, url: str, expected: int) -> None
         raise ValueError("已有索引的文档记录不完整；请用 --force 重建。")
 
 
-def _insert_source(target, doc: Document, embed_documents, version: int) -> int:
-    chunks = row_documents(doc) if version == 2 and isinstance(doc, SheetDocument) else split_document(doc)
+def _insert_source(target, doc: Document, embed_documents) -> int:
+    chunks = row_documents(doc) if isinstance(doc, SheetDocument) else split_document(doc)
     source = doc.metadata["source"]
     for offset in range(0, len(chunks), BATCH_SIZE):
         batch = chunks[offset:offset + BATCH_SIZE]
@@ -165,14 +163,14 @@ def build_snapshot(
 ) -> tuple[Snapshot, dict[str, int]]:
     previous = store.active()
     if previous and previous.version != store.version:
-        raise ValueError("索引目录已含其他版本，请在独立目录构建。")
+        raise ValueError("旧格式索引不能继续使用，请重新构建。")
     reusable = bool(previous and not force and previous.version == store.version
                     and previous.embedding_model == embedding_model)
     old = previous.sources if previous else {}
     incoming = {doc.metadata["source"]: doc for doc in documents}
     digests = {source: hashlib.sha256(
         (json.dumps([doc.metadata["title"], doc.grid], sort_keys=True, ensure_ascii=False)
-         if store.version == 2 and isinstance(doc, SheetDocument) else doc.page_content).encode()
+         if isinstance(doc, SheetDocument) else doc.page_content).encode()
     ).hexdigest() for source, doc in incoming.items()}
     matches = {source for source in incoming
                if reusable and source in old and old[source].digest == digests[source]}
@@ -201,7 +199,7 @@ def build_snapshot(
                 count = old[source].chunks
                 _copy_source(target, original, source, url, count)
             else:
-                count = _insert_source(target, doc, embed_documents, store.version)
+                count = _insert_source(target, doc, embed_documents)
             if not count:
                 raise ValueError("非空文档未生成任何分块，未发布索引。")
             states[source] = SourceState(digests[source], url, count)
