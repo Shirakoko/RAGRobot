@@ -17,7 +17,6 @@ from langchain_core.documents import Document
 from rag.rows import SheetDocument, row_documents
 from rag.splitter import split_document
 
-FORMAT_VERSION = 2  # Sheet rows keep their cells; document chunks keep heading metadata.
 COLLECTION = re.compile(r"knowledge_feishu_[a-f0-9]{32}")
 BATCH_SIZE = 128
 
@@ -31,7 +30,6 @@ class SourceState:
 
 @dataclass(frozen=True)
 class Snapshot:
-    version: int
     collection: str
     sources_digest: str
     embedding_model: str
@@ -45,7 +43,6 @@ class Snapshot:
 class SnapshotStore:
     def __init__(self, directory: Path):
         self.directory = directory
-        self.version = FORMAT_VERSION
         self.pointer = directory / "active.json"
         self._client = None
 
@@ -61,6 +58,7 @@ class SnapshotStore:
         except FileNotFoundError:
             return None
         try:
+            raw.pop("version", None)
             raw["sources"] = {key: SourceState(**value) for key, value in raw["sources"].items()}
             snapshot = Snapshot(**raw)
             if not COLLECTION.fullmatch(snapshot.collection) or any(
@@ -73,8 +71,8 @@ class SnapshotStore:
 
     def open_active(self, sources_digest: str, embedding_model: str) -> tuple[Snapshot, Any]:
         snapshot = self.active()
-        if snapshot is None or snapshot.version != self.version:
-            raise ValueError("没有与当前索引格式匹配的知识库，请先运行构建知识库脚本。")
+        if snapshot is None:
+            raise ValueError("没有已发布的知识库，请先运行构建知识库脚本。")
         if snapshot.sources_digest != sources_digest or snapshot.embedding_model != embedding_model:
             raise ValueError("没有与当前飞书链接清单和模型匹配的索引，请先运行构建知识库脚本。")
         collection = self.open(snapshot)
@@ -143,8 +141,27 @@ def _copy_source(target, original, source: str, url: str, expected: int) -> None
         raise ValueError("已有索引的文档记录不完整；请用 --force 重建。")
 
 
+def _fresh_chunks(doc: Document) -> list[Document]:
+    return row_documents(doc) if isinstance(doc, SheetDocument) else split_document(doc)
+
+
+def _stored_chunks(collection, source: str) -> list[Document]:
+    found = []
+    for result in _records(collection, include=["documents", "metadatas"], where={"source": source}):
+        found.extend(zip(result["ids"], result["documents"], result["metadatas"]))
+    found.sort(key=lambda item: int(item[0].rsplit(":", 1)[-1]))
+    return [Document(id=chunk_id, page_content=text, metadata=meta) for chunk_id, text, meta in found]
+
+
+def _same_chunks(stored: list[Document], fresh: list[Document]) -> bool:
+    def view(doc: Document):
+        return doc.page_content, {key: value for key, value in doc.metadata.items() if key != "url"}
+
+    return list(map(view, stored)) == list(map(view, fresh))
+
+
 def _insert_source(target, doc: Document, embed_documents) -> int:
-    chunks = row_documents(doc) if isinstance(doc, SheetDocument) else split_document(doc)
+    chunks = _fresh_chunks(doc)
     source = doc.metadata["source"]
     for offset in range(0, len(chunks), BATCH_SIZE):
         batch = chunks[offset:offset + BATCH_SIZE]
@@ -162,18 +179,18 @@ def build_snapshot(
     embed_documents, *, force: bool = False,
 ) -> tuple[Snapshot, dict[str, int]]:
     previous = store.active()
-    if previous and previous.version != store.version:
-        raise ValueError("旧格式索引不能继续使用，请重新构建。")
-    reusable = bool(previous and not force and previous.version == store.version
-                    and previous.embedding_model == embedding_model)
+    reusable = bool(previous and not force and previous.embedding_model == embedding_model)
     old = previous.sources if previous else {}
     incoming = {doc.metadata["source"]: doc for doc in documents}
     digests = {source: hashlib.sha256(
         (json.dumps([doc.metadata["title"], doc.grid], sort_keys=True, ensure_ascii=False)
          if isinstance(doc, SheetDocument) else doc.page_content).encode()
     ).hexdigest() for source, doc in incoming.items()}
-    matches = {source for source in incoming
-               if reusable and source in old and old[source].digest == digests[source]}
+    candidates = {source for source in incoming
+                  if reusable and source in old and old[source].digest == digests[source]}
+    original = store.open(previous) if candidates else None
+    matches = {source for source in candidates
+               if _same_chunks(_stored_chunks(original, source), _fresh_chunks(incoming[source]))}
     stats = {
         "新增": len(incoming.keys() - old.keys()),
         "更新": sum(source not in matches or old[source].url != incoming[source].metadata["url"]
@@ -191,7 +208,6 @@ def build_snapshot(
     name = f"knowledge_feishu_{uuid4().hex}"
     target = store.client.create_collection(name, embedding_function=None)
     try:
-        original = store.open(previous) if matches else None
         states: dict[str, SourceState] = {}
         for source, doc in incoming.items():
             url = doc.metadata["url"]
@@ -203,7 +219,7 @@ def build_snapshot(
             if not count:
                 raise ValueError("非空文档未生成任何分块，未发布索引。")
             states[source] = SourceState(digests[source], url, count)
-        snapshot = Snapshot(store.version, name, sources_digest, embedding_model, states)
+        snapshot = Snapshot(name, sources_digest, embedding_model, states)
         if target.count() != snapshot.count:
             raise ValueError("新索引记录数校验失败，未发布索引。")
         store.publish(snapshot)
