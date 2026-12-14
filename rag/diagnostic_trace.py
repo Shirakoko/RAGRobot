@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 import re
 
 from rag.diagnostic_index import redact_excerpt
@@ -37,7 +37,6 @@ class Trace:
     errors: tuple[tuple[str, str], ...]
     text: str = ""
     start: int | None = None
-    image: bool = False
 
     @property
     def heading(self) -> str:
@@ -94,113 +93,15 @@ def _scan(text: str) -> tuple[list[tuple[int, int, Frame]], dict[int, tuple[str,
 
 
 def _trace(text: str, frames: list[tuple[int, int, Frame]], errors: dict[int, tuple[str, str]],
-           start: int | None, *, image: bool = False) -> Trace:
+           start: int | None) -> Trace:
     ordered_frames = (frame for _, _, frame in sorted(frames, key=lambda row: row[0], reverse=True))
     ordered_errors = (error for _, error in sorted(errors.items()))
-    # Keep frame order (including repeated frames) so caller/callee corroboration uses actual neighbors.
-    return Trace(tuple(ordered_frames)[:_LIMIT], tuple(dict.fromkeys(ordered_errors))[:_LIMIT], text, start, image)
+    # Innermost frame first, so lookup starts at the raising function.
+    return Trace(tuple(ordered_frames)[:_LIMIT], tuple(dict.fromkeys(ordered_errors))[:_LIMIT], text, start)
 
 
 def parse_trace(text: str) -> Trace:
     return _trace(text, *_scan(text))
-
-
-def _clue_items(data: object, field: str):
-    if isinstance(data, dict) and isinstance(items := data.get(field), list):
-        yield from (item for item in items[:_LIMIT] if isinstance(item, dict))
-
-
-def _ground(item: dict, normalized: str) -> tuple[int, int, str] | None:
-    excerpt = item.get("excerpt")
-    if not isinstance(excerpt, str) or not excerpt.strip() or len(excerpt) > 480:
-        return None
-    excerpt = excerpt.strip()
-    if not normalized:
-        return 0, len(excerpt), excerpt
-    pattern = r"(?<![\w./\\-])" + r"\s+".join(re.escape(word) for word in excerpt.split()) + r"(?![\w./\\-])"
-    if match := re.search(pattern, normalized):
-        return match.start(), match.end(), match[0]
-    return None
-
-
-def _field(item: dict, name: str, limit: int) -> str:
-    value = item.get(name)
-    return value.strip() if isinstance(value, str) and len(value) <= limit else ""
-
-
-def _in_excerpt(value: str, excerpt: str, *, path: bool = False) -> bool:
-    # A basename or partial identifier inside a longer token is not independent support.
-    prefix = r"/*" if path else ""
-    return bool(value and re.search(rf"(?<![\w./-]){prefix}{re.escape(value)}(?![\w./-])", excerpt))
-
-
-def read_image_trace(visible: str, data: object) -> Trace:
-    """Merge grounded image clues with parsed text; inferred values cannot replace observed ones."""
-    frames, errors, first = _scan(visible)
-    proposals: dict[int, list[Frame]] = {}
-    new_frames: list[tuple[int, int, Frame]] = []
-    snippets: dict[str, int] = {}
-    for item in _clue_items(data, "frames"):
-        if not (grounded := _ground(item, visible)):
-            continue
-        start, end, excerpt = grounded
-        path = _path(_field(item, "path", 400))
-        function = _function(_field(item, "function", 160))
-        if not _in_excerpt(path, excerpt.replace("\\", "/"), path=True):
-            continue
-        if not _in_excerpt(function, excerpt):
-            function = ""
-        parsed = parse_trace(excerpt)
-        if len(parsed.frames) > 1 or (parsed.frames and parsed.frames[0].path != path):
-            continue
-        observed = parsed.frames[0] if parsed.frames else Frame(path)
-        value = item.get("line")
-        line = value if type(value) is int and value == observed.line else None
-        if observed.function and function != observed.function:
-            function = ""
-        proposal = Frame(path, line, function)
-        overlaps = [i for i, (a, b, _) in enumerate(frames) if visible and a < end and start < b]
-        if len(overlaps) == 1:
-            i = overlaps[0]
-            if frames[i][2].path != path:
-                continue
-        elif not overlaps:
-            previous = ([j for j, (a, b, _) in enumerate(new_frames) if a < end and start < b]
-                        if visible else ([snippets[excerpt]] if excerpt in snippets else []))
-            if len(previous) > 1 or (previous and new_frames[previous[0]][2].path != path):
-                continue
-            if previous:
-                i = len(frames) + previous[0]
-            else:
-                i = len(frames) + len(new_frames)
-                snippets[excerpt] = len(new_frames)
-                new_frames.append((start if visible else i, end, Frame(path)))
-        else:
-            continue
-        proposals.setdefault(i, []).append(proposal)
-        start = visible.rfind("\n", 0, start) + 1
-        first = start if first is None else min(first, start)
-    frames.extend(new_frames)
-    for i, candidates in proposals.items():
-        start, end, frame = frames[i]
-        functions = {f.function for f in candidates if f.function}
-        lines = {f.line for f in candidates if f.line is not None}
-        line = frame.line or (next(iter(lines)) if len(lines) == 1 else None)
-        function = frame.function or (next(iter(functions)) if len(functions) == 1 else "")
-        frames[i] = start, end, replace(frame, line=line, function=function)
-
-    for item in _clue_items(data, "exceptions"):
-        if not (grounded := _ground(item, visible)):
-            continue
-        start, _, excerpt = grounded
-        kind, message = _field(item, "type", 80), _field(item, "message", 320)
-        # Accept only the exception as written, never a model-generated paraphrase.
-        if kind and (kind, message) in parse_trace(excerpt).errors:
-            if not any(k == kind and m == message for k, m in errors.values()):
-                errors[start if visible else len(errors)] = kind, message
-            start = visible.rfind("\n", 0, start) + 1
-            first = start if first is None else min(first, start)
-    return _trace(visible, frames, errors, first, image=True)
 
 
 def routing_text(text: str, trace: Trace | None = None, *, keep_prefix: bool = True) -> str:

@@ -230,11 +230,9 @@ class VisionAnswerTests(unittest.IsolatedAsyncioTestCase):
         self.rag.assert_not_awaited()
 
     async def test_recognized_image_log_is_only_a_summary_for_router_and_knowledge(self):
-        observed = "C:/private/person/data_loader.py | parse_rows"
+        observed = 'File "C:/private/person/data_loader.py", line 4, in parse_rows\nValueError: row format is invalid'
         question = '看操作手册\nFile "quoted.py", line 12, in private_function\nValueError: PRIVATE_MESSAGE'
-        self.output(visible_text=observed, diagnostic_clues={"frames": [
-            {"path": "C:/private/person/data_loader.py", "function": "parse_rows", "excerpt": observed},
-        ]})
+        self.output(visible_text=observed)
         self.rag.return_value = "参见操作手册。"
         decision = dialogue.TextDecision("knowledge", search_query="操作手册")
         with patch.object(vision, "classify_text", new_callable=AsyncMock, return_value=decision) as route:
@@ -246,6 +244,43 @@ class VisionAnswerTests(unittest.IsolatedAsyncioTestCase):
         for raw in ("private/person", "parse_rows", "private_function", "PRIVATE_MESSAGE", "quoted.py"):
             self.assertNotIn(raw, route.await_args.args[1])
             self.assertNotIn(raw, payload)
+
+    async def test_parsed_traceback_is_diagnosed_when_the_router_does_not_choose_it(self):
+        observed = (
+            "Action 310360700 字段 TaskGroup 单元格「第三章第三节 决裂」\n"
+            "Traceback (most recent call last):\n"
+            'File "datastruct_core.py", line 87, in load_data_from_excel_section\n'
+            "ValueError: invalid literal for int()"
+        )
+        self.output(visible_text=observed, description="窗口里写着三处错误")
+        service = NS(answer=AsyncMock(return_value="源码未匹配，文档里有改法"))
+        for route in ("general", "clarify", "capability"):
+            service.answer.reset_mock()
+            decision = dialogue.TextDecision(route, answer="从图里能看出来")
+            with patch.object(vision, "classify_text", new_callable=AsyncMock, return_value=decision):
+                result = await vision.answer_images(
+                    "这个报错咋办", [("image/png", PNG)], self.retriever, diagnostics=service,
+                )
+            self.assertEqual(result, "源码未匹配，文档里有改法")
+            self.assertNotIn("窗口里写着三处错误", result)
+            service.answer.assert_awaited()
+            self.assertTrue(service.answer.await_args.kwargs["image_trace"].frames)
+            self.assertIs(service.answer.await_args.kwargs["retriever"], self.retriever)
+        self.rag.assert_not_awaited()
+
+    async def test_knowledge_route_still_searches_when_the_screenshot_has_a_traceback(self):
+        observed = 'File "data_loader.py", line 4, in parse_rows\nValueError: row format is invalid'
+        self.output(visible_text=observed, description="报错截图")
+        self.rag.return_value = "文档里的改法"
+        service = NS(answer=AsyncMock())
+        decision = dialogue.TextDecision("knowledge", search_query="Excel 字段")
+        with patch.object(vision, "classify_text", new_callable=AsyncMock, return_value=decision):
+            result = await vision.answer_images(
+                "看操作手册", [("image/png", PNG)], self.retriever, diagnostics=service,
+            )
+        self.assertEqual(result, "文档里的改法")
+        service.answer.assert_not_awaited()
+        self.rag.assert_awaited()
 
 
 class DeepSeekWireTests(unittest.IsolatedAsyncioTestCase):

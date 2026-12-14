@@ -11,7 +11,7 @@ import bot
 from rag import diagnostics, dialogue, vision
 from rag.diagnostic_index import (Call, Index, Release, build_index, extract_calls,
                                  load_index, source_chunks, source_repo)
-from rag.diagnostic_trace import Frame, parse_trace, read_image_trace, routing_text
+from rag.diagnostic_trace import parse_trace, routing_text
 from rag.intent import DiagnosticIntent
 from tests.test_vision import PNG, event
 
@@ -229,45 +229,6 @@ class IndexTests(unittest.TestCase):
 
 
 class TraceTests(unittest.TestCase):
-    def test_structured_values_require_a_grounded_excerpt(self):
-        visible = 'C:/private/person/Datastruct/data_loader.py | parse_rows'
-        item = {"path": "C:/private/person/Datastruct/data_loader.py", "function": "parse_rows",
-                "excerpt": visible}
-        trace = read_image_trace(visible, {"frames": [item]})
-        self.assertEqual(trace.frames, (Frame(item["path"], None, "parse_rows"),))
-        self.assertNotIn("private/person", routing_text(visible, trace, keep_prefix=False))
-        self.assertEqual(read_image_trace("prefix" + visible, {"frames": [item]}).frames, ())
-        wrong = {**item, "function": "parse_rowse"}
-        self.assertEqual(read_image_trace(visible, {"frames": [wrong]}).frames, (Frame(item["path"]),))
-        bad = {**item, "excerpt": visible + " invented"}
-        self.assertEqual(read_image_trace(visible, {"frames": [bad]}).frames, ())
-
-    def test_conflicting_annotations_do_not_override_the_transcript(self):
-        visible = 'File "data_loader.py", line 42, in parse_rows\nValueError: row format is invalid'
-        wrong_frame = {"path": "data_loader.py", "line": 99, "function": "data_loader",
-                       "excerpt": visible.splitlines()[0]}
-        wrong_error = {"type": "ValueError", "message": "definitely caused by the table",
-                       "excerpt": visible.splitlines()[1]}
-        trace = read_image_trace(visible, {"frames": [wrong_frame], "exceptions": [wrong_error]})
-        self.assertEqual(trace.frames, (Frame("data_loader.py", 42, "parse_rows"),))
-        self.assertEqual(trace.errors, (("ValueError", "row format is invalid"),))
-        excerpt = "data_loader.py | parse_rows | other_rows"
-        choices = [{"path": "data_loader.py", "function": name, "excerpt": excerpt}
-                   for name in ("parse_rows", "other_rows")]
-        self.assertEqual(read_image_trace(excerpt, {"frames": choices}).frames, (Frame("data_loader.py"),))
-
-    def test_grounded_structured_only_image_and_unmatched_descriptive_text(self):
-        trace = read_image_trace("", {
-            "frames": [{"path": "data_loader.py", "function": "parse_rows",
-                        "excerpt": "data_loader.py | parse_rows"}],
-            "exceptions": [{"type": "ValueError", "message": "row format is invalid",
-                            "excerpt": "ValueError: row format is invalid"}],
-        })
-        self.assertEqual(trace.frames, (Frame("data_loader.py", None, "parse_rows"),))
-        self.assertEqual(trace.errors, (("ValueError", "row format is invalid"),))
-        self.assertIn("ValueError", routing_text("", trace))
-        self.assertEqual(parse_trace("File data_loader.py is in the docs").frames, ())
-
     def test_same_line_error_does_not_absorb_the_next_frame_or_hide_user_intent(self):
         flattened = 'ValueError: row format is invalid File "data_loader.py", line 4, in parse_rows'
         self.assertEqual(parse_trace(flattened).errors, (("ValueError", "row format is invalid"),))
@@ -277,53 +238,6 @@ class TraceTests(unittest.TestCase):
 
 
 class AnswerTests(unittest.IsolatedAsyncioTestCase):
-    async def test_image_structure_recovers_an_unparseable_frame_without_extra_vision_calls(self):
-        visible = "C:/private/person/Datastruct/data_loader.py | parse_rows"
-        item = {"path": "C:/private/person/Datastruct/data_loader.py", "function": "parse_rows", "excerpt": visible}
-        service = diagnostics.Diagnostics(fixture())
-        with patch.object(dialogue, "get_llm") as router, patch.object(vision, "_vision_llm") as model, \
-                patch.object(diagnostics, "get_llm") as provider:
-            router.return_value.ainvoke = AsyncMock(return_value=NS(content='{"route":"diagnostics"}'))
-            provider.return_value.ainvoke = AsyncMock(return_value=NS(content='{"claims":[]}'))
-            image_output = {"visible_text": visible, "diagnostic_clues": {"frames": [item]}}
-            model.return_value.ainvoke = AsyncMock(return_value=NS(content=json.dumps(image_output)))
-            image = await vision.answer_images("", [("image/png", PNG)], object(), diagnostics=service)
-            self.assertIn("`parse_rows`", image)
-            self.assertNotIn("private/person", router.return_value.ainvoke.await_args.args[0][-1].content)
-            model.return_value.ainvoke.assert_awaited_once()
-            provider.return_value.ainvoke.assert_awaited_once()
-            image_output["diagnostic_clues"]["frames"][0]["function"] = "parse_r0ws"
-            model.return_value.ainvoke.return_value = NS(content=json.dumps(image_output))
-            unreadable = await vision.answer_images("", [("image/png", PNG)], object(), diagnostics=service)
-            self.assertIn("完整调用栈", unreadable)
-            self.assertNotIn("源码依据", unreadable)
-            provider.return_value.ainvoke.assert_awaited_once()
-
-    async def test_fuzzy_typo_requires_exact_message_and_stays_in_the_resolved_file(self):
-        files = dict(SOURCES)
-        files["Unrelated/other.py"] = b'def parse_r0ws(raw):\n    raise ValueError("row format is invalid")\n'
-        service = diagnostics.Diagnostics(Index(tuple(c for p, text in files.items() for c in source_chunks(p, text))))
-        with patch.object(diagnostics, "get_llm") as provider:
-            model = provider.return_value.ainvoke = AsyncMock(return_value=NS(content='{"claims":[]}'))
-            for typo in ("parse_r0ws", "parse_row", "parse_rowsx"):
-                with self.subTest(typo=typo):
-                    trace = read_image_trace(f'File "data_loader.py", line 4, in {typo}\n'
-                                             'ValueError: row format is invalid', None)
-                    answer = await service.answer("", image_trace=trace, intent=EXPLAIN)
-                    self.assertIn("交叉定位", answer)
-                    self.assertIn("`parse_rows`", answer)
-                    self.assertNotIn("other.py", answer)
-                    payload = json.loads(model.await_args.args[0][-1].content)
-                    self.assertEqual({r["function"] for r in payload["evidence"]}, {"parse_rows"})
-            for text in ('File "data_loader.py", line 4, in parse_r0ws\nValueError: different error message',
-                         'File "data_loader.py", line 4', 'ValueError:', 'line 4'):
-                with self.subTest(insufficient=text):
-                    answer = await service.answer("", image_trace=read_image_trace(text, None), intent=EXPLAIN)
-                    self.assertIn("完整调用栈", answer)
-                    self.assertNotIn("源码依据", answer)
-                    self.assertNotIn("data_loader.py", answer)
-            self.assertEqual(model.await_count, 3)
-
     async def test_equal_candidates_do_not_fall_through_to_model_or_loose_keywords(self):
         path = "data_loader.py"
         content = (b'class First:\n    def parse_rows(self):\n        raise ValueError("row format is invalid")\n\n'
@@ -331,26 +245,11 @@ class AnswerTests(unittest.IsolatedAsyncioTestCase):
         service = diagnostics.Diagnostics(Index(tuple(source_chunks(path, content))))
         with patch.object(diagnostics, "get_llm") as provider:
             model = provider.return_value.ainvoke = AsyncMock()
-            for name in ("parse_rows", "parse_r0ws"):
-                trace = read_image_trace(f'File "{path}", line 2, in {name}\nValueError: row format is invalid', None)
-                answer = await service.answer("", image_trace=trace, intent=EXPLAIN)
-                self.assertIn("完整调用栈", answer)
-                self.assertNotIn("源码依据", answer)
+            text = f'File "{path}", line 2, in parse_rows\nValueError: row format is invalid'
+            answer = await service.answer(text, intent=EXPLAIN)
+            self.assertIn("完整调用栈", answer)
+            self.assertNotIn("源码依据", answer)
             model.assert_not_awaited()
-
-    def test_adjacent_static_call_can_confirm_typo_but_does_not_bridge_a_missing_frame(self):
-        files = [
-            ("main.py", b"from data_loader import parse_rows\n\ndef run_jobs():\n    return parse_rows()\n"),
-            ("data_loader.py", b"def parse_rows():\n    return 1\n\ndef parse_roas():\n    return 2\n"),
-        ]
-        index = Index(tuple(c for p, text in files for c in source_chunks(p, text)), calls=extract_calls(files))
-        outer, inner = 'File "main.py", line 4, in run_jobs', 'File "data_loader.py", line 1, in parse_ro0s'
-        evidence = diagnostics.select_evidence(index, read_image_trace(f"{outer}\n{inner}", None))
-        self.assertEqual(evidence.match, "fuzzy")
-        self.assertEqual([c.symbol for c in evidence.chunks], ["parse_rows"])
-        gap = 'File "external.py", line 2, in relay'
-        evidence = diagnostics.select_evidence(index, read_image_trace(f"{outer}\n{gap}\n{inner}", None))
-        self.assertEqual(evidence.chunks, [])
 
     async def test_text_and_image_send_same_general_pipeline_evidence_before_existing_routes(self):
         service = diagnostics.Diagnostics(fixture())
@@ -380,8 +279,9 @@ class AnswerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(text.route, "diagnostics")
         self.assertEqual(text.body, image)
         self.assertEqual(ds.await_count, 2)
-        for part in ("包含 9.9", "PioneerVersion 使用这个枚举", "核对实际运行包", "datastruct/_enum.py"):
+        for part in ("包含 9.9", "PioneerVersion 使用这个枚举", "核对实际运行包"):
             self.assertIn(part, image)
+        self.assertNotIn("源码依据", image)
         self.assertNotIn("修改版本号", image)
         self.assertEqual(text_router.return_value.ainvoke.await_count, 2)
         payload = json.loads(text_router.return_value.ainvoke.await_args_list[0].args[0][-1].content)
@@ -428,6 +328,9 @@ class AnswerTests(unittest.IsolatedAsyncioTestCase):
         payload = json.loads(model.ainvoke.await_args.args[0][-1].content)
         self.assertNotIn("private/person", payload["quoted"])
         self.assertNotIn("row format is invalid", payload["quoted"])
+        system = model.ainvoke.await_args.args[0][0].content
+        self.assertIn("任务工具链线索：调用栈", system)
+        self.assertIn("咋办", system)
 
     async def test_no_match_and_unreadable_do_not_guess(self):
         service = diagnostics.Diagnostics(fixture())
@@ -463,8 +366,8 @@ class AnswerTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(diagnostics, "get_llm") as provider:
             model = provider.return_value.ainvoke = AsyncMock(return_value=NS(content=json.dumps(valid)))
             answer = await service.answer(PARSE_TRACE, intent=EXPLAIN)
-        self.assertIn("空行会在解析前触发格式异常 [1]", answer)
-        self.assertIn("data_loader.py:", answer)
+        self.assertIn("空行会在解析前触发格式异常", answer)
+        self.assertNotIn("源码依据", answer)
         self.assertNotIn("另一个原因", answer)
         payload = json.loads(model.call_args.args[0][1].content)
         self.assertLessEqual(len(payload["evidence"]), 5)
@@ -484,7 +387,7 @@ class AnswerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(endpoint.await_count, 2)
         self.assertEqual(failed, invalid)
         self.assertIn("已定位到相关源码，但还不能确认根因", failed)
-        self.assertIn("data_loader.py", failed)
+        self.assertNotIn("源码依据", failed)
         self.assertNotIn("无证据的猜测", failed)
 
     async def test_moved_line_text_and_image_cite_the_function_and_one_call(self):
@@ -530,9 +433,9 @@ class AnswerTests(unittest.IsolatedAsyncioTestCase):
             })))
             image = await vision.answer_images("", [("image/png", PNG)], object(), diagnostics=service)
         self.assertEqual(text.body, image)
-        for part in ("当前源码中的候选原因", "parse_rows", "Scripts/export.py", "write_rows",
-                     "data_loader.py:", "源码依据"):
+        for part in ("当前源码中的候选原因", "parse_rows", "Scripts/export.py", "write_rows"):
             self.assertIn(part, image)
+        self.assertNotIn("源码依据", image)
         self.assertNotIn("快照", image)
         for hidden in ("unrelated", "DECOY_NOT_CALLED", "DYNAMIC_NOT_TRACED", "报错截图"):
             self.assertNotIn(hidden, image)
@@ -551,11 +454,51 @@ class AnswerTests(unittest.IsolatedAsyncioTestCase):
                 {"text": "空行会在解析前触发格式异常", "evidence_id": 1, "quote": "row format is invalid"},
             ]})))
             reply = await service.answer(PARSE_TRACE, intent=EXPLAIN, retriever=retriever)
-        self.assertLess(reply.index("当前源码中的候选原因"), reply.index("操作建议（飞书文档）"))
+        self.assertLess(reply.index("当前源码中的候选原因"), reply.index("操作建议："))
         self.assertIn("[手册](https://example.feishu.cn/docx/Guide)", reply)
+        self.assertIn("TaskEditorDataTools 打不开", seen["question"])
         self.assertNotIn('File "', seen["question"])
         self.assertNotIn("def parse_rows", seen["question"])
         self.assertNotIn("private/person", seen["question"])
+
+    async def test_unmatched_source_still_searches_docs_with_the_data_errors(self):
+        service = diagnostics.Diagnostics(fixture())
+        incident = (
+            "Action 310360700 配置了服务端 Action 31，Excel字段 comment_main，单元格「第三章第三节 决裂」\n"
+            "Traceback (most recent call last):\n"
+            '  File "C:/private/person/missing_tool.py", line 9, in load_rows\n'
+            "ValueError: cannot convert chapter title"
+        )
+        seen = {}
+
+        async def docs(question, history, retriever, **kwargs):
+            seen["question"] = question
+            return "把该格改成数字。\n\n来源：[手册](https://example.feishu.cn/docx/Guide)"
+
+        retriever = NS(ainvoke=AsyncMock(), table=object())
+        with patch.object(diagnostics, "rag_answer", side_effect=docs), \
+                patch.object(diagnostics, "get_llm") as provider:
+            provider.return_value.ainvoke = AsyncMock()
+            reply = await service.answer(incident, intent=EXPLAIN, retriever=retriever)
+        self.assertIn("没有匹配", reply)
+        self.assertIn("操作建议：", reply)
+        self.assertLess(reply.index("没有匹配"), reply.index("操作建议"))
+        self.assertIn("310360700", seen["question"])
+        self.assertIn("comment_main", seen["question"])
+        self.assertIn("第三章第三节 决裂", seen["question"])
+        self.assertIn("ValueError", seen["question"])
+        for hidden in ("missing_tool.py", "private/person", 'File "', "load_rows"):
+            self.assertNotIn(hidden, seen["question"])
+        provider.return_value.ainvoke.assert_not_awaited()
+
+    async def test_question_without_an_exception_does_not_search_documents(self):
+        service = diagnostics.Diagnostics(fixture())
+        retriever = NS(ainvoke=AsyncMock(), table=object())
+        with patch.object(diagnostics, "rag_answer", new_callable=AsyncMock) as docs:
+            reply = await service.answer("又卡在启动画面了", intent=EXPLAIN, retriever=retriever)
+        docs.assert_not_awaited()
+        self.assertIn("完整调用栈", reply)
+        self.assertNotIn("操作建议", reply)
 
     async def test_ordinary_question_does_not_search_source(self):
         service = diagnostics.Diagnostics(fixture())

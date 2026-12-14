@@ -18,6 +18,7 @@ KNOWLEDGE_GUIDE = """知识库分支的 intent：
 DIAGNOSTIC_SCHEMA = '"diagnostic":{"mode":"explain","build":"","use_quote":false}'
 DIAGNOSTIC_GUIDE = """任务工具链运行异常、Python 调用栈诊断或该工具链的发布/同步记录查询用 diagnostics；
 翻译日志、询问普通图标、任务数据检查告警等不走源码诊断。带归一化诊断签名的引用只在当前问题承接该诊断时才用。
+出现「任务工具链线索：调用栈」时选 diagnostics，不要因为「咋办」或画面文字已经能读懂就改选 general 或 clarify。
 diagnostic.mode：查发布包、升级步骤、同步目录或发布说明用 release，其余诊断用 explain。
 diagnostic.build 逐字抄录问题或相关引用中明确的构建号，不要从异常值推断；确实承接引用时 diagnostic.use_quote 为 true。"""
 
