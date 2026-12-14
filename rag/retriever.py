@@ -9,6 +9,7 @@ import config
 from langchain_core.documents import Document
 from langchain_core.retrievers import BaseRetriever
 
+from rag.doc_images import IMAGE_KIND
 from rag.embedder import get_embeddings
 from rag.rows import ActionTable
 from rag.store import read_chunks
@@ -19,13 +20,14 @@ class _VectorRetriever(BaseRetriever):
     count: int
     embed_query: Callable[[str], list[float]]
     pool_size: int | None = None
+    where: dict | None = None
 
     def _get_relevant_documents(self, query: str, *, run_manager=None) -> list[Document]:
         if not self.count:
             return []
         hits = self.collection.query(
             query_embeddings=[self.embed_query(query)], n_results=min(self.pool_size or config.RAG_TOP_K, self.count),
-            include=["documents", "metadatas"],
+            include=["documents", "metadatas"], **({"where": self.where} if self.where else {}),
         )
         return [Document(id=chunk_id, page_content=text, metadata=meta)
                 for chunk_id, text, meta in zip(hits["ids"][0], hits["documents"][0], hits["metadatas"][0])]
@@ -47,6 +49,7 @@ class _KeywordRetriever(BaseRetriever):
 class _SimpleEnsembleRetriever(BaseRetriever):
     retrievers: list[BaseRetriever]
     weights: list[float]
+    limit: int | None = None
 
     def _get_relevant_documents(self, query: str, *, run_manager=None) -> list[Document]:
         scores: dict[str, float] = defaultdict(float)
@@ -58,7 +61,7 @@ class _SimpleEnsembleRetriever(BaseRetriever):
                 key = doc.id or f"{doc.metadata['source']}\n{doc.page_content}"
                 scores[key] += weight / (60 + rank)
                 documents[key] = doc
-        return [documents[key] for key in sorted(scores, key=scores.get, reverse=True)[:config.RAG_TOP_K]]
+        return [documents[key] for key in sorted(scores, key=scores.get, reverse=True)[:self.limit or config.RAG_TOP_K]]
 
 
 _RULE_HEADING = re.compile(r"^(?:\x60)?([A-Z][A-Za-z0-9_]{3,})(?:\x60)?$", re.ASCII)
@@ -70,10 +73,12 @@ class GroundedRetriever:
     semantic: BaseRetriever
     table: ActionTable
     rules: dict[str, list[Document]]
+    images: BaseRetriever | None = None
 
     @classmethod
     def create(cls, semantic: BaseRetriever, documents: list[Document]):
         rules = defaultdict(list)
+        documents = [doc for doc in documents if doc.metadata.get("kind") != IMAGE_KIND]
         for doc in documents:
             if doc.metadata.get("kind") == "sheet_row":
                 continue
@@ -93,23 +98,32 @@ class GroundedRetriever:
 
 def build_retriever(collection, count: int, *, embed_query=None) -> GroundedRetriever:
     pool_size = max(1, config.RAG_TOP_K) * 3
-    vector = _VectorRetriever(
-        collection=collection, count=count,
-        embed_query=embed_query or (lambda query: get_embeddings().embed_query(query)),
-        pool_size=pool_size if config.USE_HYBRID else None,
-    )
+    query_embedding = embed_query or (lambda query: get_embeddings().embed_query(query))
     documents = read_chunks(collection) if count else []
-    if not config.USE_HYBRID or not count:
-        return GroundedRetriever.create(vector, documents)
+    images = [doc for doc in documents if doc.metadata.get("kind") == IMAGE_KIND]
+    texts = [doc for doc in documents if doc.metadata.get("kind") != IMAGE_KIND]
+    vector = _VectorRetriever(
+        collection=collection, count=len(texts), embed_query=query_embedding,
+        pool_size=pool_size if config.USE_HYBRID else None, where={"kind": {"$ne": IMAGE_KIND}} if images else None,
+    )
+    image_vector = (_VectorRetriever(collection=collection, count=len(images), embed_query=query_embedding,
+                                     pool_size=8 if config.USE_HYBRID else 4, where={"kind": IMAGE_KIND})
+                    if images else None)
 
-    import jieba
-    from rank_bm25 import BM25L
+    def hybrid(base, rows, pool, limit=None):
+        if not config.USE_HYBRID or not rows:
+            return base
+        import jieba
+        from rank_bm25 import BM25L
 
-    def tokenize(text: str) -> list[str]:
-        return [token for token in jieba.lcut(text.lower()) if token.strip()]
+        def tokenize(text: str) -> list[str]:
+            return [token for token in jieba.lcut(text.lower()) if token.strip()]
 
-    # BM25L keeps positive scores for exact hits even with very small corpora.
-    bm25 = _KeywordRetriever(index=BM25L([tokenize(doc.page_content) for doc in documents]),
-                             documents=documents, tokenize=tokenize, pool_size=pool_size)
-    ensemble = _SimpleEnsembleRetriever(retrievers=[vector, bm25], weights=[0.5, 0.5])
-    return GroundedRetriever.create(ensemble, documents)
+        # BM25L keeps positive scores for exact hits even with very small corpora.
+        bm25 = _KeywordRetriever(index=BM25L([tokenize(doc.page_content) for doc in rows]),
+                                 documents=rows, tokenize=tokenize, pool_size=pool)
+        return _SimpleEnsembleRetriever(retrievers=[base, bm25], weights=[0.5, 0.5], limit=limit)
+
+    retriever = GroundedRetriever.create(hybrid(vector, texts, pool_size), texts)
+    retriever.images = hybrid(image_vector, images, 8, 4)
+    return retriever

@@ -54,7 +54,7 @@ def image_message(kind: str, payload: dict) -> ImageMessage:
     return ImageMessage("\n".join(lines), tuple(keys))
 
 
-def _mime_type(data: bytes) -> str | None:
+def image_mime_type(data: bytes) -> str | None:
     if data.startswith(b"\xff\xd8\xff"):
         return "image/jpeg"
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
@@ -91,7 +91,7 @@ def download_images(client, refs: tuple[tuple[str, str], ...]) -> list[tuple[str
             raise ImageInputError(unavailable)
         if len(data) > MAX_IMAGE_BYTES:
             raise ImageInputError("单张图片不能超过 8 MiB，请缩小后重发。")
-        if not (mime := _mime_type(data)):
+        if not (mime := image_mime_type(data)):
             raise ImageInputError("请发送 JPEG、PNG 或 WebP 格式的图片。")
         images.append((mime, data))
     return images

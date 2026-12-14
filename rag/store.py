@@ -14,6 +14,7 @@ from uuid import uuid4
 import chromadb
 from langchain_core.documents import Document
 
+from rag.doc_images import IMAGE_KIND, DocxDocument
 from rag.rows import SheetDocument, row_documents
 from rag.splitter import split_document
 
@@ -121,12 +122,21 @@ def _records(collection, *, include: list[str], where: dict | None = None) -> It
         offset += len(result["ids"])
 
 
-def read_chunks(collection) -> list[Document]:
+def read_chunks(collection, *, where: dict | None = None) -> list[Document]:
     return [
         Document(id=chunk_id, page_content=text, metadata=meta)
-        for result in _records(collection, include=["documents", "metadatas"])
+        for result in _records(collection, include=["documents", "metadatas"], where=where)
         for chunk_id, text, meta in zip(result["ids"], result["documents"], result["metadatas"])
     ]
+
+
+def read_image_cache(store: SnapshotStore) -> dict[str, str]:
+    snapshot = store.active()
+    if snapshot is None:
+        return {}
+    return {chunk.metadata["image_cache_key"]: chunk.page_content
+            for chunk in read_chunks(store.open(snapshot), where={"kind": IMAGE_KIND})
+            if chunk.metadata.get("image_cache_key") and chunk.page_content}
 
 
 def _copy_source(target, original, source: str, url: str, expected: int) -> None:
@@ -142,7 +152,21 @@ def _copy_source(target, original, source: str, url: str, expected: int) -> None
 
 
 def _fresh_chunks(doc: Document) -> list[Document]:
-    return row_documents(doc) if isinstance(doc, SheetDocument) else split_document(doc)
+    if isinstance(doc, SheetDocument):
+        return row_documents(doc)
+    chunks = split_document(doc) if doc.page_content.strip() else []
+    return chunks + doc.image_chunks if isinstance(doc, DocxDocument) else chunks
+
+
+def _digest(doc: Document) -> str:
+    if isinstance(doc, SheetDocument):
+        data = json.dumps([doc.metadata["title"], doc.grid], sort_keys=True, ensure_ascii=False)
+    elif isinstance(doc, DocxDocument) and doc.image_chunks:
+        data = json.dumps([doc.page_content, [[item.metadata["image_cache_key"], item.page_content]
+                                             for item in doc.image_chunks]], ensure_ascii=False)
+    else:
+        data = doc.page_content
+    return hashlib.sha256(data.encode()).hexdigest()
 
 
 def _stored_chunks(collection, source: str) -> list[Document]:
@@ -182,10 +206,7 @@ def build_snapshot(
     reusable = bool(previous and not force and previous.embedding_model == embedding_model)
     old = previous.sources if previous else {}
     incoming = {doc.metadata["source"]: doc for doc in documents}
-    digests = {source: hashlib.sha256(
-        (json.dumps([doc.metadata["title"], doc.grid], sort_keys=True, ensure_ascii=False)
-         if isinstance(doc, SheetDocument) else doc.page_content).encode()
-    ).hexdigest() for source, doc in incoming.items()}
+    digests = {source: _digest(doc) for source, doc in incoming.items()}
     candidates = {source for source in incoming
                   if reusable and source in old and old[source].digest == digests[source]}
     original = store.open(previous) if candidates else None

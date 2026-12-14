@@ -190,7 +190,7 @@ def _handle_text_message(chat_id: str, sender_id: str, user_text: str, retriever
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(
                 asyncio.run,
-                rag_answer(user_text, history, retriever, quoted=quoted),
+                rag_answer(user_text, history, retriever, quoted=quoted, document_images=True),
             )
             reply = future.result()
     except Exception as e:

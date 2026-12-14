@@ -11,14 +11,18 @@ from urllib.parse import parse_qs, urlsplit
 
 import lark_oapi as lark
 from langchain_core.documents import Document
-from lark_oapi.api.docx.v1 import GetDocumentRequest, ListDocumentBlockRequest
+from lark_oapi.api.docx.v1 import GetDocumentBlockRequest, GetDocumentRequest, ListDocumentBlockRequest
+from lark_oapi.api.drive.v1 import DownloadMediaRequest
 from lark_oapi.api.sheets.v3 import GetSpreadsheetRequest, QuerySpreadsheetSheetRequest
 from lark_oapi.api.wiki.v2 import GetNodeSpaceRequest
 from lark_oapi.core.enum import AccessTokenType, HttpMethod
 from lark_oapi.core.exception import ObtainAccessTokenException
 from lark_oapi.core.model import BaseRequest
 from requests import RequestException
+
+from rag.doc_images import DocxDocument, ImageRef
 from rag.rows import SheetDocument
+from utils.feishu_images import MAX_IMAGE_BYTES, image_mime_type
 
 
 @dataclass(frozen=True)
@@ -27,6 +31,10 @@ class SourceLink:
     kind: str
     token: str
     sheet_id: str | None = None
+
+    @property
+    def can_have_images(self) -> bool:
+        return self.kind in {"docx", "wiki"} and self.sheet_id is None
 
 
 @dataclass(frozen=True)
@@ -43,37 +51,44 @@ class FeishuError(RuntimeError):
         self.transient = transient
 
 
+def _source_link(value) -> SourceLink:
+    if not isinstance(value, str):
+        raise ValueError
+    parts = urlsplit(value.strip())
+    host = parts.netloc.lower()
+    if parts.scheme != "https" or not re.fullmatch(r"(?:[a-z0-9-]+\.)*feishu\.cn", host):
+        raise ValueError
+    match = re.fullmatch(r"/(docx|wiki|sheets)/([A-Za-z0-9_-]+)/?", parts.path)
+    if not match:
+        raise ValueError
+    kind, token = match.groups()
+    selections = parse_qs(parts.query, keep_blank_values=True).get("sheet", []) if kind != "docx" else []
+    if selections and (len(selections) != 1 or not re.fullmatch(r"[A-Za-z0-9_-]+", selections[0])):
+        raise ValueError
+    sheet_id = selections[0] if selections else None
+    url = f"https://{host}/{kind}/{token}"
+    if sheet_id:
+        url += f"?sheet={sheet_id}"
+    return SourceLink(url, kind, token, sheet_id)
+
+
 def load_sources(path: Path) -> list[SourceLink]:
     try:
         payload = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError) as exc:
         raise ValueError(f"无法读取 {path.name}；请从 feishu_sources.example.json 创建清单并检查 JSON 格式。") from exc
-    if not isinstance(payload, dict) or set(payload) != {"urls"} or not isinstance(payload["urls"], list):
-        raise ValueError(f'{path.name} 的格式必须是 {{"urls": [...]}}。')
+    # Accept the old image opt-in field so existing local manifests need no manual migration.
+    if (not isinstance(payload, dict) or set(payload) - {"urls", "image_urls"}
+            or not isinstance(payload.get("urls"), list)):
+        raise ValueError(f'{path.name} 需要 "urls" 数组。')
 
     sources: dict[str, SourceLink] = {}
     for index, value in enumerate(payload["urls"], 1):
         try:
-            if not isinstance(value, str):
-                raise ValueError
-            parts = urlsplit(value.strip())
-            host = parts.netloc.lower()
-            if parts.scheme != "https" or not re.fullmatch(r"(?:[a-z0-9-]+\.)*feishu\.cn", host):
-                raise ValueError
-            match = re.fullmatch(r"/(docx|wiki|sheets)/([A-Za-z0-9_-]+)/?", parts.path)
-            if not match:
-                raise ValueError
-            kind, token = match.groups()
-            selections = parse_qs(parts.query, keep_blank_values=True).get("sheet", []) if kind != "docx" else []
-            if selections and (len(selections) != 1 or not re.fullmatch(r"[A-Za-z0-9_-]+", selections[0])):
-                raise ValueError
+            link = _source_link(value)
         except ValueError:
             raise ValueError(f"{path.name} 第 {index} 项不是有效的飞书 /docx/、/wiki/ 或 /sheets/ HTTPS 链接。") from None
-        sheet_id = selections[0] if selections else None
-        url = f"https://{host}/{kind}/{token}"
-        if sheet_id:
-            url += f"?sheet={sheet_id}"
-        sources.setdefault(url, SourceLink(url, kind, token, sheet_id))
+        sources.setdefault(link.url, link)
     return list(sources.values())
 
 
@@ -82,9 +97,17 @@ def sources_digest(sources: list[SourceLink]) -> str:
     return hashlib.sha256(data.encode()).hexdigest()
 
 
+def image_source_link(path: Path, url: str) -> SourceLink | None:
+    try:
+        return next((link for link in load_sources(path) if link.can_have_images and link.url == url), None)
+    except ValueError:
+        return None
+
+
 class FeishuDocs:
     def __init__(self, client: Any):
         self.client = client
+        self.image_indexer = None
 
     @classmethod
     def connect(cls, app_id: str, app_secret: str) -> "FeishuDocs":
@@ -138,9 +161,9 @@ class FeishuDocs:
         if resource.kind == "sheets":
             return self._fetch_spreadsheet(resource, link)
         document = self._fetch_docx(resource.token, link)
-        return [document] if document.page_content.strip() else []
+        return [document] if document.page_content.strip() or document.image_chunks else []
 
-    def _fetch_docx(self, document_id: str, link: SourceLink) -> Document:
+    def _fetch_docx(self, document_id: str, link: SourceLink) -> DocxDocument:
         request = GetDocumentRequest.builder().document_id(document_id).build()
         document = self._request("读取文档信息", self.client.docx.v1.document.get, request).document
         if document is None:
@@ -163,11 +186,47 @@ class FeishuDocs:
             if not page_token or page_token in seen:
                 raise FeishuError("飞书返回了无效的正文分页游标。", transient=True)
             seen.add(page_token)
-        content = blocks_to_markdown(blocks)
-        return Document(
+        metadata = {"source": f"feishu/docx/{document_id}.md", "url": link.url, "title": title}
+        refs = []
+        indexer = self.image_indexer
+        content = blocks_to_markdown(blocks, refs if indexer is not None else None)
+        images = []
+        for ref in refs:
+            if image := indexer.index(metadata, document_id, document.revision_id, ref, self.download_image):
+                images.append(image)
+        return DocxDocument(
             page_content=f"# {title}\n\n{content}" if content else "",
-            metadata={"source": f"feishu/docx/{document_id}.md", "url": link.url, "title": title},
+            metadata=metadata, image_chunks=images,
         )
+
+    def download_image(self, media_token: str) -> tuple[str, bytes]:
+        request = DownloadMediaRequest.builder().file_token(media_token).build()
+        return self._request("下载文档图片", self.client.drive.v1.media.download, request, decode=_media_bytes)
+
+    async def download_live_image(self, media_token: str) -> tuple[str, bytes]:
+        request = DownloadMediaRequest.builder().file_token(media_token).build()
+        response = await self.client.drive.v1.media.adownload(request)
+        return _media_bytes(response)
+
+    async def image_is_current(self, link: SourceLink, meta: dict) -> bool:
+        if not link.can_have_images or link.url != meta["url"]:
+            return False
+        document_id = link.token
+        if link.kind == "wiki":
+            request = GetNodeSpaceRequest.builder().token(link.token).build()
+            result = await self.client.wiki.v2.space.aget_node(request)
+            node = result.data.node if result.success() and result.data is not None else None
+            if node is None or node.obj_type != "docx":
+                return False
+            document_id = node.obj_token
+        if link.kind not in {"docx", "wiki"} or document_id != meta["document_id"]:
+            return False
+        request = (GetDocumentBlockRequest.builder().document_id(document_id).block_id(meta["block_id"])
+                   .document_revision_id(-1).build())
+        result = await self.client.docx.v1.document_block.aget(request)
+        block = result.data.block if result.success() and result.data is not None else None
+        return (block is not None and block.block_id == meta["block_id"] and block.block_type == 27
+                and block.image is not None and block.image.token == meta["media_token"])
 
     def _fetch_spreadsheet(self, resource: ResourceRef, link: SourceLink) -> list[Document]:
         token = resource.token
@@ -234,6 +293,16 @@ def _one_line(text: str) -> str:
     return " ".join(text.split())
 
 
+def _media_bytes(response) -> tuple[str, bytes]:
+    if not response.success() or response.file is None:
+        raise FeishuError("飞书未返回图片素材。")
+    with response.file as stream:
+        data = stream.read(MAX_IMAGE_BYTES + 1)
+    if len(data) > MAX_IMAGE_BYTES or not (mime := image_mime_type(data)):
+        raise FeishuError("文档图片超过 8 MiB 或不是 JPEG、PNG、WebP。")
+    return mime, data
+
+
 def _sheet_values(response) -> list:
     body = json.loads(response.raw.content)
     data = body.get("data") if isinstance(body, dict) else None
@@ -296,14 +365,17 @@ def _text(field: Any) -> str:
     ).strip()
 
 
-def blocks_to_markdown(blocks: list) -> str:
+def blocks_to_markdown(blocks: list, images: list[ImageRef] | None = None) -> str:
     by_id = {block.block_id: block for block in blocks if block.block_id}
     root = next((block for block in by_id.values() if block.block_type == 1), None)
     if root is None:
         raise FeishuError("飞书正文缺少根块。", transient=True)
     visited = set()
+    headings: dict[int, str] = {}
+    nearby = ""
 
     def render(block_id: str) -> str:
+        nonlocal nearby
         if block_id in visited:
             return ""
         block = by_id.get(block_id)
@@ -314,9 +386,16 @@ def blocks_to_markdown(blocks: list) -> str:
         kind = block.block_type or 0
         if kind in {18, 22, 23, 25, 26, 33, 37, 49, 50} or any(
             getattr(block, field, None) is not None
-            for field in ("source_synced", "reference_synced", "reference_base", "sheet", "bitable", "file", "image", "wiki_catalog", "sub_page_list")
+            for field in ("source_synced", "reference_synced", "reference_base", "sheet", "bitable", "file", "wiki_catalog", "sub_page_list")
         ):
             return ""  # External/synced content is not part of the allowlist.
+        image = getattr(block, "image", None)
+        if kind == 27 or image is not None:
+            if images is not None and kind == 27:
+                caption = getattr(getattr(image, "caption", None), "content", None) or ""
+                images.append(ImageRef(block_id, getattr(image, "token", None) or "",
+                                       " / ".join(headings.values())[:250], nearby, _one_line(caption)[:240]))
+            return ""
         if kind == 31 and block.table is not None:
             table = block.table
             cells = table.cells or children
@@ -333,6 +412,12 @@ def blocks_to_markdown(blocks: list) -> str:
         if 3 <= kind <= 11:
             value = _text(getattr(block, f"heading{kind - 2}"))
             line = f"{'#' * min(kind - 1, 6)} {value}" if value else ""
+            if images is not None and value:
+                headings_keys = [level for level in headings if level >= kind]
+                for level in headings_keys:
+                    del headings[level]
+                headings[kind] = _one_line(value)
+                nearby = ""
         else:
             field_prefix = {2: ("text", ""), 12: ("bullet", "- "), 13: ("ordered", "1. "),
                             14: ("code", ""), 15: ("quote", "> "), 17: ("todo", "- ")}.get(kind)
@@ -340,6 +425,8 @@ def blocks_to_markdown(blocks: list) -> str:
                 field, prefix = field_prefix
                 value = _text(getattr(block, field))
                 line = prefix + value if value else ""
+                if images is not None and value:
+                    nearby = _one_line(value)[:300]
         return "\n\n".join(filter(None, [line, *(render(child) for child in children)]))
 
     return render(root.block_id)

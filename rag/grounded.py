@@ -9,6 +9,7 @@ from langchain_core.documents import Document
 from langchain_core.messages import HumanMessage, SystemMessage
 
 import config
+from rag.doc_images import IMAGE_KIND
 from rag.retriever import GroundedRetriever
 from rag.rows import RowAnswer, norm
 
@@ -86,6 +87,8 @@ def _material(docs: list[Document]) -> list[dict]:
     seen = set()
     total = 0
     for doc in docs:
+        if doc.metadata.get("kind") == IMAGE_KIND:
+            continue
         item = _context_record(doc)
         key = doc.id or (item["url"], item["text"])
         if key in seen or not item["url"] or not item["text"].strip():

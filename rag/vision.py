@@ -1,14 +1,11 @@
 """Read the user's images directly. Only the grounded path can answer internal facts."""
 
-import base64
 import json
 import re
-from urllib.parse import urlsplit
 
-from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 
-import config
+from rag.image_model import JSON_RESPONSE, image_messages, vision_llm
 from rag.pipeline import rag_answer
 from rag.retriever import GroundedRetriever
 
@@ -34,12 +31,7 @@ require_knowledge 为 true 时，只能返回 knowledge 或 clarify。
 
 
 def _vision_llm() -> ChatOpenAI:
-    extra = ({"extra_body": {"thinking": {"type": "disabled"}}}
-             if urlsplit(config.DEEPSEEK_BASE_URL).hostname == "api.deepseek.com" else {})
-    return ChatOpenAI(
-        model="deepseek-flash", api_key=config.DEEPSEEK_API_KEY, base_url=config.DEEPSEEK_BASE_URL,
-        temperature=0, max_tokens=2400, max_retries=0, timeout=45, **extra,
-    )
+    return vision_llm(ChatOpenAI)
 
 
 def _field(payload: dict, name: str) -> str:
@@ -50,19 +42,14 @@ def _field(payload: dict, name: str) -> str:
 async def answer_images(question: str, images: list[tuple[str, bytes]], history: list[dict],
                         retriever: GroundedRetriever, *, quoted: str = "") -> str:
     internal = bool(_INTERNAL.search(question))
-    prompt = json.dumps({
+    payload = {
         "question": question or _DEFAULT_QUESTION,
         "quoted_text": quoted,
         "require_knowledge": internal,
-    }, ensure_ascii=False)
-    parts = [{"type": "text", "text": prompt}]
-    for mime, data in images:
-        encoded = base64.b64encode(data).decode("ascii")
-        parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}})
+    }
 
     response = await _vision_llm().ainvoke(
-        [SystemMessage(content=_SYSTEM), HumanMessage(content=parts)],
-        response_format={"type": "json_object"},
+        image_messages(_SYSTEM, payload, images), **JSON_RESPONSE,
     )
     try:
         result = json.loads(response.content)

@@ -4,9 +4,10 @@ import argparse
 import sys
 
 import config
+from rag.doc_images import ImageIndexer
 from rag.embedder import EmbeddingLoadError, get_embeddings
-from rag.feishu import FeishuDocs, FeishuError, load_sources, sources_digest
-from rag.store import SnapshotStore, build_snapshot
+from rag.feishu import FeishuDocs, FeishuError, image_source_link, load_sources, sources_digest
+from rag.store import SnapshotStore, build_snapshot, read_image_cache
 
 
 def sync_documents(links, api):
@@ -42,12 +43,19 @@ def run(force: bool) -> int:
         links = load_sources(config.FEISHU_SOURCES_FILE)
         print(f"飞书知识库同步：{len(links)} 个不同链接。", flush=True)
         api = FeishuDocs.connect(config.APP_ID, config.APP_SECRET) if links else None
+        store = SnapshotStore(config.FEISHU_INDEX_DIR)
+        indexer = None
+        if any(link.can_have_images for link in links):
+            print("普通文档图片会自动入库，首次识别可能需要较长时间。", flush=True)
+            indexer = ImageIndexer({} if force else read_image_cache(store),
+                                   lambda url: image_source_link(config.FEISHU_SOURCES_FILE, url))
+            api.image_indexer = indexer
         documents, failed = sync_documents(links, api)
         digest = sources_digest(links)
         if sources_digest(load_sources(config.FEISHU_SOURCES_FILE)) != digest:
             raise ValueError("同步期间链接清单发生变化，请重新运行构建脚本。")
         snapshot, stats = build_snapshot(
-            SnapshotStore(config.FEISHU_INDEX_DIR), documents, digest, config.EMBEDDING_MODEL,
+            store, documents, digest, config.EMBEDDING_MODEL,
             lambda texts: get_embeddings().embed_documents(texts), force=force,
         )
     except (FeishuError, ValueError, OSError, EmbeddingLoadError) as exc:
@@ -58,6 +66,10 @@ def run(force: bool) -> int:
         return 1
     counts = "，".join(f"{name} {count}" for name, count in stats.items())
     print(f"{counts}，跳过 {failed}；已发布 {len(snapshot.sources)} 个来源（文档或工作表）、{snapshot.count} 个分块。")
+    if indexer is not None:
+        image = indexer.stats
+        print(f"文档图片：新增识别 {image.indexed}，复用 {image.reused}，无可索引内容 {image.skipped}，失败 {image.failed}。")
+        failed += image.failed
     print("请重启机器人使本次同步生效。")
     return 2 if failed else 0
 
