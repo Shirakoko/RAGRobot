@@ -51,7 +51,7 @@ async def answer_images(question: str, images: list[tuple[str, bytes]], retrieve
         return decision.answer
     if decision.route == "diagnostics" and diagnostics is not None:
         return await diagnostics.answer(question, quoted=quoted, observed=visible or description,
-                                        intent=decision.diagnostic)
+                                        intent=decision.diagnostic, retriever=retriever)
     if decision.route == "knowledge":
         clues = [safe_quote] if safe_quote else []
         if observed := (visible or description):

@@ -91,7 +91,7 @@ async def reply_to_text(question: str, retriever: GroundedRetriever, *, quoted: 
     if decision.route == "error":
         return TextReply(decision.answer, "error")
     if decision.route == "diagnostics" and diagnostics is not None:
-        reply = await diagnostics.answer(question, quoted=quoted, intent=decision.diagnostic)
+        reply = await diagnostics.answer(question, quoted=quoted, intent=decision.diagnostic, retriever=retriever)
         return TextReply(reply, "diagnostics")
     if decision.route == "knowledge":
         reply = await rag_answer(decision.safe_question, [], retriever, quoted=decision.safe_quote,

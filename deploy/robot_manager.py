@@ -189,7 +189,7 @@ class RobotManager:
         for action in ("build", "publish"):
             self.add_button(knowledge_buttons, action)
         ttk.Label(knowledge_buttons, textvariable=self.build_status).pack(side="left", padx=(8, 0))
-        ttk.Label(knowledge, text="本机构建前请先停本机机器人；云端发布会短暂停服，成功后自动启动。").pack(anchor="w", pady=(4, 0))
+        ttk.Label(knowledge, text="本机构建前请先停本机机器人；云端发布会短暂停服，并按默认分支同步诊断索引，成功后自动启动。").pack(anchor="w", pady=(4, 0))
 
         ttk.Label(page, textvariable=self.activity).pack(anchor="w", pady=(10, 4))
         self.log = ScrolledText(page, wrap="word", height=10, state="disabled")

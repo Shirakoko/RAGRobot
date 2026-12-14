@@ -2,7 +2,8 @@ param(
     [string]$Server,
     [switch]$CheckOnly,
     [switch]$Rollback,
-    [switch]$BatchMode
+    [switch]$BatchMode,
+    [string]$Snapshot
 )
 
 $ErrorActionPreference = 'Stop'
@@ -14,7 +15,12 @@ if ($BatchMode) { $sshOptions += @('-o', 'BatchMode=yes') }
 try {
     if ($Rollback -and $CheckOnly) { throw 'Use either -Rollback or -CheckOnly.' }
     if (-not $Rollback) {
-        $snapshot = Join-Path $repo 'local_state\diagnostics\active.json'
+        if ($Snapshot) {
+            if (-not (Test-Path -LiteralPath $Snapshot -PathType Leaf)) { throw 'Diagnostic snapshot was not found.' }
+            $snapshot = $Snapshot
+        } else {
+            $snapshot = Join-Path $repo 'local_state\diagnostics\active.json'
+        }
         $python = Join-Path $repo '.venv\Scripts\python.exe'
         Push-Location -LiteralPath $repo
         try {
