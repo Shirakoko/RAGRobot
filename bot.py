@@ -7,6 +7,7 @@ import concurrent.futures
 import json
 import re
 import sys
+import threading
 import time
 from collections import OrderedDict
 
@@ -15,12 +16,15 @@ from lark_oapi.api.im.v1 import CreateMessageRequest, CreateMessageRequestBody, 
 
 import config
 from document_actions import check_whitelist
+from document_actions.check_whitelist.workflow import FeishuMessages
 from rag.embedder import EmbeddingLoadError
 from rag.feishu import load_sources, sources_digest
 from rag.pipeline import rag_answer
 from rag.retriever import build_retriever
 from rag.store import SnapshotStore
+from rag.vision import answer_images
 from utils.conversation import append_history, clear_history, get_history
+from utils.feishu_images import ImageInputError, download_images, image_message, mentions_bot
 from utils.markdown_to_lark import markdown_to_lark
 
 
@@ -28,7 +32,10 @@ from utils.markdown_to_lark import markdown_to_lark
 
 _processed_ids: set[str] = set()
 _sent_messages: OrderedDict[str, str] = OrderedDict()
+_sent_lock = threading.Lock()
 _recent_turns: dict[tuple[str, str, str, str], float] = {}
+_image_pool = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="vision")
+_image_slots = threading.BoundedSemaphore(4)
 _SENT_LIMIT = 500
 _QUOTE_LIMIT = 1500
 _TURN_DEDUPE_SECONDS = 15
@@ -47,10 +54,11 @@ _client = lark.Client.builder() \
 def _remember_sent(message_id: str | None, text: str) -> None:
     if not message_id or not text.strip():
         return
-    _sent_messages[message_id] = text
-    _sent_messages.move_to_end(message_id)
-    while len(_sent_messages) > _SENT_LIMIT:
-        _sent_messages.popitem(last=False)
+    with _sent_lock:
+        _sent_messages[message_id] = text
+        _sent_messages.move_to_end(message_id)
+        while len(_sent_messages) > _SENT_LIMIT:
+            _sent_messages.popitem(last=False)
 
 
 def _trim_quote(text: str) -> str:
@@ -92,32 +100,36 @@ def _text_from_content(content: str | None) -> str:
     return "\n".join(lines)
 
 
-def _fetch_message_text(message_id: str) -> str:
-    """接收事件不含被回复消息的正文，按 parent_id 再读一次。"""
+def _fetch_message_items(message_id: str) -> list:
+    """接收事件不含被回复消息的正文，按 ID 再读一次。"""
     try:
         request = GetMessageRequest.builder().message_id(message_id).build()
         response = _client.im.v1.message.get(request)
     except Exception as exc:
         lark.logger.error(f"读取被回复消息失败: {type(exc).__name__}")
-        return ""
+        return []
     if not response.success() or not response.data or not response.data.items:
         code = getattr(response, "code", None)
         hint = ""
         if code in {99991661, 99991663, 99991664, 99991665, 99991668, 99991672, 99991679}:
             hint = "；读取群里被回复的消息需要开通「获取群组中所有消息」(im:message.group_msg)"
-        lark.logger.error(
-            f"读不到被回复的消息 {message_id} code={code} msg={getattr(response, 'msg', None)}{hint}"
-        )
-        return ""
+        lark.logger.error(f"读不到被回复的消息 {message_id} code={code}{hint}")
+        return []
+    return response.data.items
+
+
+def _message_items_text(items: list) -> str:
     parts = []
-    for item in response.data.items:
+    for item in items:
         body = item.body.content if item.body else ""
         text = check_whitelist.without_credentials(_text_from_content(body))
         if text and text not in parts:
             parts.append(text)
-        elif not text:
-            lark.logger.info(f"被回复消息没有可用文本 {message_id} type={item.msg_type}")
     return "\n\n".join(parts)
+
+
+def _fetch_message_text(message_id: str) -> str:
+    return _message_items_text(_fetch_message_items(message_id))
 
 
 def _duplicate_turn(chat_id: str, sender_id: str, user_text: str, parent_id: str | None) -> bool:
@@ -133,12 +145,13 @@ def _duplicate_turn(chat_id: str, sender_id: str, user_text: str, parent_id: str
 
 
 def _quoted_message(parent_id: str) -> str:
-    cached = _sent_messages.get(parent_id)
+    with _sent_lock:
+        cached = _sent_messages.get(parent_id)
+        if cached is not None:
+            _sent_messages.move_to_end(parent_id)
     if cached is None:
         cached = _fetch_message_text(parent_id)
         _remember_sent(parent_id, cached)
-    else:
-        _sent_messages.move_to_end(parent_id)
     return _trim_quote(cached)
 
 
@@ -186,6 +199,43 @@ def _handle_text_message(chat_id: str, sender_id: str, user_text: str, retriever
     _send_message_sync(chat_id, reply)
 
 
+def _handle_image_message(chat_id: str, user_text: str, refs: tuple[tuple[str, str], ...],
+                          history: list[dict], retriever, *, quoted: str) -> None:
+    if not _image_slots.acquire(blocking=False):
+        _send_message_sync(chat_id, "现在有几张图片正在处理中，请稍后再发。")
+        return
+
+    def run() -> None:
+        try:
+            try:
+                images = download_images(_client, refs)
+                reply = asyncio.run(answer_images(user_text, images, history, retriever, quoted=quoted))
+            except ImageInputError as exc:
+                reply = str(exc)
+            except Exception as exc:
+                lark.logger.warning(f"图片问答失败: {type(exc).__name__}")
+                reply = "暂时没能处理图片，请稍后重试，或补充文字说明。"
+            _send_message_sync(chat_id, reply)
+        except Exception as exc:
+            lark.logger.error(f"发送图片问答回复失败: {type(exc).__name__}")
+        finally:
+            _image_slots.release()
+
+    try:
+        _image_pool.submit(run)
+    except Exception:
+        _image_slots.release()
+        raise
+
+
+def _message_payload(content: str | None) -> dict:
+    try:
+        payload = json.loads(content or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
 # ── 事件处理器 ──────────────────────────────────────────────
 
 def do_p2_im_message_receive_v1(data: lark.im.v1.P2ImMessageReceiveV1, retriever, whitelist=None, bot_open_id=None) -> None:
@@ -202,16 +252,34 @@ def do_p2_im_message_receive_v1(data: lark.im.v1.P2ImMessageReceiveV1, retriever
             lark.logger.info(f"历史积压消息已跳过: {msg_id}")
             return
 
-        # 仅处理文本
-        if message.message_type != "text":
-            lark.logger.info(f"非文本消息已跳过: {message.message_type}")
+        kind = message.message_type
+        if kind not in {"text", "image", "post"}:
             return
 
-        # Document writes have their own durable deduplication and never enter RAG.
-        content = json.loads(message.content)
-        raw_text = content.get("text", "")
-        if check_whitelist.route_message(message, data.event.sender, raw_text, workflow=whitelist,
-                                         client=_client, app_id=config.APP_ID, bot_open_id=bot_open_id):
+        content = _message_payload(message.content)
+        sender = data.event.sender
+        media = image_message(kind, content)
+        raw_text = content.get("text", "") if kind == "text" else media.text
+        if not isinstance(raw_text, str):
+            return
+        # Only plain user text enters the existing command router.
+        if kind == "text" and check_whitelist.route_message(
+            message, sender, raw_text, workflow=whitelist, client=_client, app_id=config.APP_ID,
+            bot_open_id=bot_open_id,
+        ):
+            return
+
+        user_text = check_whitelist.without_credentials(_MENTION_PLACEHOLDER.sub("", raw_text)).strip()
+        is_user = getattr(sender, "sender_type", None) == "user"
+        addressed = is_user and mentions_bot(message, media.mentions, config.APP_ID, bot_open_id)
+        direct_parent = getattr(message, "parent_id", None)
+        inspect_parent = bool(addressed and direct_parent and user_text != "/reset")
+        if kind != "text":
+            direct_image = (is_user and chat_id in config.IMAGE_ONLY_CHAT_IDS and not raw_text.strip()
+                            and not media.mentions and not getattr(message, "mentions", None))
+            if not (addressed or direct_image) or not (media.keys or inspect_parent):
+                return
+        if kind == "text" and not user_text and not inspect_parent:
             return
 
         if msg_id in _processed_ids:
@@ -222,26 +290,42 @@ def do_p2_im_message_receive_v1(data: lark.im.v1.P2ImMessageReceiveV1, retriever
             for oid in list(_processed_ids)[:1000]:
                 _processed_ids.discard(oid)
 
-        # 普通问答沿用 @ 占位符清理。
-        user_text = check_whitelist.without_credentials(_MENTION_PLACEHOLDER.sub("", raw_text)).strip()
-        if not user_text:
+        sender_id = "unknown"
+        if sender_identity := getattr(sender, "sender_id", None):
+            sender_id = (getattr(sender_identity, "open_id", None)
+                         or getattr(sender_identity, "union_id", None) or "unknown")
+
+        refs = [(msg_id, key) for key in media.keys]
+        parent_text = None
+        if inspect_parent:
+            # Do not use root_id or chat history to select or download an image.
+            items = [item for item in _fetch_message_items(direct_parent)
+                     if item.message_id == direct_parent and item.chat_id == chat_id and not item.deleted]
+            parent_text = _trim_quote(_message_items_text(items))
+            if items:
+                item = items[0]
+                parent_media = image_message(item.msg_type, _message_payload(item.body.content if item.body else None))
+                if not parent_media.keys:
+                    _remember_sent(direct_parent, parent_text)
+                refs.extend((direct_parent, key) for key in parent_media.keys)
+            elif not refs:
+                _send_message_sync(chat_id, "读不到被回复的消息，请把原图重新发给我，或补充文字说明。")
+                return
+        if refs:
+            # Retain picture order, including repeats, for "first vs. second" questions.
+            _handle_image_message(chat_id, user_text, tuple(refs), list(get_history(chat_id, sender_id)),
+                                  retriever, quoted=parent_text or "")
+            return
+        if kind != "text" or not user_text:
             return
 
-        sender_id = "unknown"
-        if data.event.sender and data.event.sender.sender_id:
-            sender_id = (
-                data.event.sender.sender_id.open_id
-                or data.event.sender.sender_id.union_id
-                or "unknown"
-            )
-
         parent_ids = []
-        for candidate in (getattr(message, "parent_id", None), getattr(message, "root_id", None)):
+        for candidate in (direct_parent, getattr(message, "root_id", None)):
             if candidate and candidate not in parent_ids:
                 parent_ids.append(candidate)
         quoted_parts = []
         for parent_id in parent_ids:
-            text = _quoted_message(parent_id)
+            text = parent_text if parent_id == direct_parent and parent_text is not None else _quoted_message(parent_id)
             if text and text not in quoted_parts:
                 quoted_parts.append(text)
         quoted = _trim_quote("\n\n".join(quoted_parts))
@@ -299,11 +383,11 @@ def main() -> int:
         lark.logger.error(f"任务检查白名单未启用: {detail}")
 
     bot_open_id = None
+    try:
+        bot_open_id = FeishuMessages(_client, config.APP_ID).bot_open_id()
+    except Exception as exc:
+        lark.logger.warning(f"未能获取 Bot open_id，可能无法识别图片消息中的 @: {type(exc).__name__}")
     if whitelist is not None:
-        try:
-            bot_open_id = whitelist.messages.bot_open_id()
-        except Exception as exc:
-            lark.logger.warning(f"未能获取机器人身份，白名单指令可不带 @ 使用: {type(exc).__name__}")
         print(f"任务检查白名单: 已启用（{len(settings.chats)} 个群）")
     else:
         print("任务检查白名单: 未启用")

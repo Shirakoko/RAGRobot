@@ -36,6 +36,9 @@ ALLOWED_CHAT_IDS: set[str] = set(
     for s in os.getenv("ALLOWED_CHAT_IDS", "").split(",")
     if s.strip()
 )
+IMAGE_ONLY_CHAT_IDS: set[str] = {
+    s.strip() for s in os.getenv("IMAGE_ONLY_CHAT_IDS", "").split(",")
+} & ALLOWED_CHAT_IDS
 
 # 路径
 BASE_DIR = Path(__file__).parent
