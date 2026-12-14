@@ -145,7 +145,7 @@ async def answer_from_images(question, query, retriever, *, listed, assets: Imag
     try:
         return await asyncio.wait_for(_answer(question, query, retriever, listed, assets, get_vision_llm), timeout=35)
     except Exception as exc:
-        _LOG.warning("文档图片问答已回退到正文 (%s)", type(exc).__name__)
+        _LOG.warning("文档图片问答未完成，保留已核对的正文 (%s)", type(exc).__name__)
         return None
     finally:
         _SLOTS.release()
@@ -172,7 +172,7 @@ async def _answer(question, query, retriever, listed, assets, get_vision_llm):
                        [image for _, image in chosen]),
         **JSON_RESPONSE,
     )
-    claims = verified_claims(verified.content, [""] * len(chosen), limit=4, verbatim=False, max_text=350)
+    claims = verified_claims(verified.content, [""] * len(chosen), limit=4, verbatim=False)
     lines, sources = [], {}
     for text, _, number in claims:
         if text in lines or _SOURCE_LINE.search(text) or not listed(chosen[number - 1][0]):

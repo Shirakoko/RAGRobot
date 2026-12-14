@@ -194,7 +194,8 @@ def _whole_rule(key: str, docs: list[Document], mode: str) -> tuple[str, str] | 
 
 
 async def answer_grounded(question: str, history: list[dict], retriever: GroundedRetriever, *, quoted: str,
-                          get_llm, intent: KnowledgeIntent, search_query: str = "") -> Answer:
+                          get_llm, intent: KnowledgeIntent, search_query: str = "",
+                          start_image_search=None) -> Answer:
     # References may identify a rule, side or ActionID; no previous reply becomes evidence.
     clues = [quoted] if quoted.strip() else []
     clues.extend(turn["content"] for turn in reversed(history[-6:]) if turn["role"] == "user")
@@ -229,6 +230,9 @@ async def answer_grounded(question: str, history: list[dict], retriever: Grounde
     query = " ".join(part for part in (question, search_context, *names) if part).strip()
     result = Answer(NO_EVIDENCE, "document", query=query)
     result.context = _material(docs if docs else await retriever.ainvoke(query))
+    # Originals use this same query once the text lookup has finished, so the two snapshot reads stay sequential.
+    if start_image_search is not None:
+        start_image_search(query)
     if not result.context:
         return result
     observed = [label for key, label in zip(keys, names) if key in reported]

@@ -6,11 +6,11 @@ from dataclasses import dataclass
 
 
 KNOWLEDGE_SCHEMA = ('"search_query":"","intent":{"mode":"fact","rule_scope":"","name_list":"",'
-                    '"detailed":false,"prefer_images":false,"action":null}')
+                    '"detailed":false,"action":null}')
 KNOWLEDGE_GUIDE = """知识库分支的 intent：
 - mode: fact（事实/规则要求）、why（原因/触发条件）、fix（修复/下一步）。detailed 仅在要求展开时为 true。
 - rule_scope: rule（直接询问某条任务检查规则）、incident（询问具体任务告警或承接上文排查）、空串（无关）。不要把普通工具问题当任务检查告警。不要编造规则名。
-- name_list: 日志、文件、工具（仅询问名称清单时），否则空串。问题需要看文档原图时 prefer_images 为 true。正文已经能引用时仍用正文，这个标记不替换正文答案。
+- name_list: 日志、文件、工具（仅询问名称清单时），否则空串。文档正文和配图由程序按同一问题一起检索，不要在 intent 里选择只用文字或只用图片。
 - 直接查询 Action 表单元格时填写 action：{"ids":["47","105"],"sides":["客户端"],"fields":["能否配存档"],"columns":[],"sheet":"","row":null}；解释原理、流程或问如何配置时用 null。
   只提取所问的 ActionID，不选任务编号、Step 或工作表行号；最多写 11 个不同 ID。当前问题优先，只在它明确承接上文时才从引用补齐。
   sides 只填客户端或服务端，未指定留空。明确问列号时填 columns（例如 ["G"]）；问已知字段时使用 action_fields 中的原名，未知字段保留用户的名称，不猜近似字段。未指定字段或列时使用默认功能描述。sheet 和 row 只在明确指定工作表名或行号时填写。
@@ -41,7 +41,6 @@ class KnowledgeIntent:
     rule_scope: str = ""
     name_list: str = ""
     detailed: bool = False
-    prefer_images: bool = False
     action: ActionLookup | None = None
 
 
@@ -90,7 +89,7 @@ def read_knowledge(data: dict, question: str, quoted: str = "") -> KnowledgeInte
     mode = _choice(raw, "mode", ("fact", "why", "fix"), "fact")
     return KnowledgeIntent(mode, _choice(raw, "rule_scope", ("rule", "incident")),
                            _choice(raw, "name_list", ("日志", "文件", "工具")) if mode == "fact" else "",
-                           raw.get("detailed") is True, raw.get("prefer_images") is True, lookup)
+                           raw.get("detailed") is True, lookup)
 
 
 def read_diagnostic(data: dict) -> DiagnosticIntent:

@@ -77,10 +77,10 @@ class Trace:
 def _frame_path(raw: str) -> str:
     normalized = raw.replace("\\", "/").strip()
     parts = [part for part in normalized.split("/") if part and part != "."]
-    if not parts or ".." in parts or len(normalized) > 400:
+    if not parts or ".." in parts:
         return ""
     name = parts[-1]
-    return "/".join(parts) if _SAFE_NAME.fullmatch(name) and len(name) <= 100 else ""
+    return "/".join(parts) if _SAFE_NAME.fullmatch(name) else ""
 
 
 def _function_name(name: str | None) -> str:
@@ -193,11 +193,10 @@ def evidence_for(index: Index, trace: Trace) -> list[Chunk]:
     ranked = [(score, i) for i in found if (score := _score(index, trace, i, terms, literals))]
     result = []
     used_lines: dict[str, int] = {}
-    per_file: dict[str, int] = {}
     for _, i in sorted(ranked, key=lambda entry: (entry[0], -entry[1]), reverse=True):
         chunk = index.chunks[i]
         combined = used_lines.get(chunk.path, 0) + chunk.end - chunk.start + 1
-        if combined >= chunk.file_lines or per_file.get(chunk.path, 0) >= 2:
+        if combined >= chunk.file_lines:
             continue
         candidate = [*result, chunk]
         records = [_record(j, index, item) for j, item in enumerate(candidate, 1)]
@@ -205,7 +204,6 @@ def evidence_for(index: Index, trace: Trace) -> list[Chunk]:
             continue
         result = candidate
         used_lines[chunk.path] = combined
-        per_file[chunk.path] = per_file.get(chunk.path, 0) + 1
         if len(result) == _MAX_EVIDENCE:
             break
     return result
@@ -218,7 +216,7 @@ def _references(index: Index, selected: list[Chunk]) -> str:
 
 def _symptoms(trace: Trace) -> dict:
     return {
-        "exceptions": [{"type": kind, "message": redact_excerpt(message)} for kind, message in trace.errors[:4]],
+        "exceptions": [{"type": kind, "message": redact_excerpt(message)} for kind, message in trace.errors],
         "frames": [{"path": f.path, "line": f.line, "function": f.function} for f in trace.frames],
     }
 
@@ -235,8 +233,7 @@ async def _model(prompt: str, payload: dict, timeout: int) -> dict:
 async def _interpret(index: Index, trace: Trace, evidence: list[Chunk]) -> list[str]:
     payload = {**_symptoms(trace), "evidence": [_record(i, index, item) for i, item in enumerate(evidence, 1)]}
     data = await _model(_MODEL_PROMPT, payload, _TIMEOUT_SECONDS)
-    claims = verified_claims(data, [item.text for item in evidence], limit=_MAX_CLAIMS, verbatim=True,
-                             max_text=220, min_substantive=4)
+    claims = verified_claims(data, [item.text for item in evidence], limit=_MAX_CLAIMS, verbatim=True)
     return [f"{text} [{number}]" for text, _, number in claims]
 
 
@@ -281,8 +278,8 @@ class Diagnostics:
             return cls(None)
 
     async def answer(self, question: str, *, intent: DiagnosticIntent, quoted: str = "", observed: str = "") -> str:
-        current = "\n".join((observed[:3500], question[:7000]))
-        quoted = quoted[:2000] if intent.use_quote else ""
+        current = "\n".join((observed, question))
+        quoted = quoted if intent.use_quote else ""
         start, outcome = monotonic(), "unavailable"
         try:
             trace = parse_trace(current)

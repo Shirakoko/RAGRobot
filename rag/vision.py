@@ -54,7 +54,7 @@ async def answer_images(question: str, images: list[tuple[str, bytes]], retrieve
                                         intent=decision.diagnostic)
     if decision.route == "knowledge":
         clues = [safe_quote] if safe_quote else []
-        if observed := (visible or description)[:1500]:
+        if observed := (visible or description):
             clues.append("图片线索（仅供检索）：\n" + observed)
         return await rag_answer(question or _DEFAULT_QUESTION, [], retriever, quoted="\n\n".join(clues),
                                 search_query=decision.search_query, intent=decision.knowledge, document_images=True)

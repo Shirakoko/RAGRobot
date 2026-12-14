@@ -7,20 +7,16 @@ import re
 _UNSAFE = re.compile(r"https?://|\]\s*[([]|<\w|@(?:all|所有人)", re.I)
 
 
-def quote_in_evidence(quote: str, evidence: str, *, min_substantive: int = 8) -> bool:
-    """True when quote is a continuous span of evidence text.
-
-    Knowledge quotes need eight substantive characters. Shorter code spans can lower that
-    floor, but the raw quote still has to be at least eight characters.
-    """
+def quote_in_evidence(quote: str, evidence: str) -> bool:
+    """True when quote is a non-empty continuous span of evidence text."""
     quote = quote.strip()
-    if len(quote) < 8 or len(re.sub(r"[\W_]", "", quote)) < min_substantive:
+    if not quote:
         return False
     return " ".join(quote.split()) in " ".join(evidence.split())
 
 
 def verified_claims(content: object, evidence: list[str], *, limit: int, verbatim: bool,
-                    max_text: int = 4000, min_substantive: int = 8) -> list[tuple[str, str, int]]:
+                    max_text: int = 4000) -> list[tuple[str, str, int]]:
     """Return (text, quote, evidence_id) for well-formed claims.
 
     Text evidence requires quote to occur continuously in that item. Image evidence has no
@@ -47,10 +43,7 @@ def verified_claims(content: object, evidence: list[str], *, limit: int, verbati
         quote = quote.strip()
         if not text or len(text) > max_text or not quote or _UNSAFE.search(text) or _UNSAFE.search(quote):
             continue
-        if verbatim:
-            if not quote_in_evidence(quote, evidence[number - 1], min_substantive=min_substantive):
-                continue
-        elif len(quote) > 350:
+        if verbatim and not quote_in_evidence(quote, evidence[number - 1]):
             continue
         key = (number, re.sub(r"\W", "", text.casefold()))
         if key in seen:
