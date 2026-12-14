@@ -18,7 +18,6 @@ class ImageInputError(ValueError):
 class ImageMessage:
     text: str = ""
     keys: tuple[str, ...] = ()
-    mentions: tuple[str, ...] = ()
 
 
 def image_message(kind: str, payload: dict) -> ImageMessage:
@@ -37,7 +36,6 @@ def image_message(kind: str, payload: dict) -> ImageMessage:
     title = payload.get("title")
     lines = [title.strip()] if isinstance(title, str) and title.strip() else []
     keys: list[str] = []
-    mentions: list[str] = []
     for row in payload.get("content", []):
         if not isinstance(row, list):
             continue
@@ -49,25 +47,11 @@ def image_message(kind: str, payload: dict) -> ImageMessage:
             if tag == "img":
                 key = node.get("image_key")
                 keys.append(key if isinstance(key, str) else "")
-            elif tag == "at":
-                user_id = node.get("user_id")
-                mentions.append(user_id if isinstance(user_id, str) else "")
             elif tag in ("text", "a", "code_block", "md") and isinstance(node.get("text"), str):
                 parts.append(node["text"])
         if line := "".join(parts).strip():
             lines.append(line)
-    return ImageMessage("\n".join(lines), tuple(keys), tuple(mentions))
-
-
-def mentions_bot(message, rich_mentions: tuple[str, ...], app_id: str, bot_open_id: str | None) -> bool:
-    trusted = {value for value in (app_id, bot_open_id) if value}
-    if trusted.intersection(rich_mentions):
-        return True
-    for mention in getattr(message, "mentions", None) or []:
-        identity = getattr(mention, "id", None)
-        if trusted.intersection((getattr(identity, "open_id", None), getattr(identity, "user_id", None))):
-            return True
-    return False
+    return ImageMessage("\n".join(lines), tuple(keys))
 
 
 def _mime_type(data: bytes) -> str | None:

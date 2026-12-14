@@ -31,14 +31,13 @@ HISTORY_TTL_MINUTES = int(os.getenv("HISTORY_TTL_MINUTES", "30"))
 
 # 机器人
 BOT_PERSONA = os.getenv("BOT_PERSONA", "")
+
+# 仅供任务检查白名单写表功能使用，普通问答不检查群 ID。
 ALLOWED_CHAT_IDS: set[str] = set(
     s.strip()
     for s in os.getenv("ALLOWED_CHAT_IDS", "").split(",")
     if s.strip()
 )
-IMAGE_ONLY_CHAT_IDS: set[str] = {
-    s.strip() for s in os.getenv("IMAGE_ONLY_CHAT_IDS", "").split(",")
-} & ALLOWED_CHAT_IDS
 
 # 路径
 BASE_DIR = Path(__file__).parent

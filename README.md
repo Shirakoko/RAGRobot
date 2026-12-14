@@ -5,7 +5,7 @@
 ## 首次配置
 
 1. 复用 `.env` 里的 `APP_ID` 和 `APP_SECRET`。普通文档需要「查看新版文档」只读权限，Wiki 链接需要「查看知识库」，电子表格需要读取权限（`sheets:spreadsheet:read`）。同时给应用身份授予目标资源的读取权限，例如将应用设为协作者。仅开通 API 权限不保证能读到具体的文档或表格。
-2. 在 `.env` 设置 `ALLOWED_CHAT_IDS=oc_xxx,oc_yyy`。只允许指定的群，私聊不开放；未配置白名单时 Bot 不启动。核对清单里的每篇文档都可向这些群的所有成员披露，并允许把命中的正文片段发给 DeepSeek。不会逐人验证飞书文档权限。
+2. 普通问答不设群白名单。Bot 处理飞书实际投递的用户群聊和私聊消息，不逐人检查知识库文档权限。上线前，请确认清单里的内容可以向所有能联系 Bot 的用户和群披露，并允许把命中的正文片段发给 DeepSeek。
 3. 将 `feishu_sources.example.json` 复制为 `feishu_sources.json`，在 `urls` 数组内填写真实链接（配置不提交到 Git）：
 
    ```json
@@ -32,11 +32,10 @@ hf download BAAI/bge-large-zh-v1.5 --local-dir bge-large-zh-v1.5
 
 把下载目录复制到目标机器并填写其绝对路径；`EMBEDDING_MODEL` 保持原值，它用于匹配现有索引，不用因为迁移模型文件而重建知识库。飞书和 DeepSeek 的网络访问不受这个离线设置影响。
 
-## 在群里发图提问
+## 发图提问
 
-- 在允许的群里发图文并 `@Bot`，或回复原图并 `@Bot`。例如「帮我翻译图上的说明」或「对比这两张界面」。每条最多 4 张 JPEG、PNG 或 WebP，每张最多 8 MiB。
-- 如果某个群专门用来与 Bot 对话，可把它加入 `IMAGE_ONLY_CHAT_IDS`（同时也须在 `ALLOWED_CHAT_IDS` 内）。这类群里直接发图也会收到简短描述；留空时，不会主动读取没人 `@Bot` 的图片。
-- 飞书应用须能接收对应群消息、获取机器人身份并下载消息资源。引用未 `@Bot` 的原图或处理专用群单图时，确认应用能读取该群的普通消息（`im:message.group_msg`），并已发布权限和接收消息事件的配置。
+- 群聊和私聊都可以直接发图、发带文字的图片，或回复原图提问；Bot 不要求 `@`。没附问题时，Bot 简要描述图片。每条最多 4 张 JPEG、PNG 或 WebP，每张最多 8 MiB。
+- 飞书应用仍须有相应的消息接收和资源下载权限。若飞书在群里只向应用投递 `@Bot` 的消息，要接收未 `@Bot` 的图片，需开通并发布普通群消息读取权限（`im:message.group_msg`）和消息事件配置。
 
 图片通过现有 DeepSeek API 连接发给 `deepseek-flash`，Bot 不保存或记录原图。通用看图问题直接回答；内部规范和事实仍由现有知识库提供依据。飞书文档内的配图不会因此入库，也无需重建索引。
 
@@ -87,7 +86,7 @@ Windows 须已信任该服务器的 SSH 主机指纹，且 SSH 登录用户可�
 
 原告警有多条规则时，两种卡片都可勾选一条或多条规则，再点「确认加入」或「确认去除」一次提交。也可在回复末尾用空格分隔并指定一条规则，如「帮我去除白名单 NoSavepointStepInterval」。Bot 只处理原告警里的这一个任务和选中的规则，跳过无需改动的记录，不会去除全规则白名单，并把结果汇总回复原告警。去除时删除匹配记录所在的整行，并调整规则列的合并范围；不要在同一工作表右侧并排放置其他数据。批量操作逐条写入，遇到错误时停止，已确认的写入保留。成功同步在线表后，TaskTool 才会使用更新后的白名单。
 
-1. 在 `.env` 设置在线表的 `CHECK_WHITELIST_WIKI_URL` 和「白名单」子表的 `CHECK_WHITELIST_SHEET_ID`，重启 Bot。直接复用 `ALLOWED_CHAT_IDS`；不再需要单独的开关或共享密钥。代办人可选填 `CHECK_WHITELIST_MAINTAINER_OPEN_IDS`。
+1. 在 `.env` 设置在线表的 `CHECK_WHITELIST_WIKI_URL` 和「白名单」子表的 `CHECK_WHITELIST_SHEET_ID`，用 `ALLOWED_CHAT_IDS` 指定可执行写表指令的群，然后重启 Bot。此设置不限制普通问答。代办人可选填 `CHECK_WHITELIST_MAINTAINER_OPEN_IDS`。
 2. RAGRobot 和 TaskTool 推送使用同一个飞书应用。应用需要能读取原告警、发送回复并编辑目标表。Bot 只识别本应用在同群发送的标准原卡，并对照本机已有 TaskTool 规则及负责人映射核验；转发、普通问答、纯文本告警回退或仅 @ 兜底通知人的告警不写表。不需要改 Jenkins 或重发旧卡。TaskTool 若不在默认 SilverDev 路径，可填 `CHECK_WHITELIST_TASKTOOL_SCRIPT_DIR` 指向其 `TaskDataCheck/Script` 目录。
 3. 如需点选确认，在飞书开发者后台「事件与回调 → 回调配置」用长连接订阅并发布 `card.action.trigger`。若群只订阅了 `@` 机器人的消息，回复时需 `@` Bot。先在测试群和表副本验证真实卡片读取、加入/去除和人员引用写入。
 

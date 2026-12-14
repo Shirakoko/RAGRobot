@@ -16,16 +16,15 @@ from utils import feishu_images as media
 
 PNG = b"\x89PNG\r\n\x1a\ncontents"
 JPEG = b"\xff\xd8\xffcontents"
-BOT_MENTION = NS(key="@_user_1", id=NS(open_id="ou_bot"))
 
 
 def event(kind, body, *, chat="regular", chat_type="group", msg_id="om_current",
-          parent=None, root=None, mentions=(), sender_type="user"):
+          parent=None, root=None, sender_type="user"):
     return NS(event=NS(
         sender=NS(sender_type=sender_type, sender_id=NS(open_id="ou_user")),
         message=NS(
             message_type=kind, chat_id=chat, chat_type=chat_type, content=json.dumps(body),
-            message_id=msg_id, parent_id=parent, root_id=root, mentions=mentions,
+            message_id=msg_id, parent_id=parent, root_id=root,
             create_time=str(bot._BOT_START_TIME * 1000),
         ),
     ))
@@ -85,8 +84,7 @@ class ImageDownloadTests(unittest.TestCase):
 class BotImageTests(unittest.TestCase):
     def setUp(self):
         for target, name, value in [
-            (config, "ALLOWED_CHAT_IDS", {"regular", "image-only"}),
-            (config, "IMAGE_ONLY_CHAT_IDS", {"image-only", "outside"}),
+            (config, "ALLOWED_CHAT_IDS", {"write-only-group"}),
             (bot, "_processed_ids", set()),
             (bot, "_sent_messages", OrderedDict()),
             (bot, "_recent_turns", {}),
@@ -107,17 +105,10 @@ class BotImageTests(unittest.TestCase):
                body=NS(content=json.dumps(body))),
         ]))
 
-    def test_unaddressed_media_and_wrong_groups_verifiably_do_not_fetch_or_send(self):
-        original = {"image_key": "one"}
-        someone_else = NS(key="@_user_1", id=NS(open_id="ou_someone"))
+    def test_app_media_and_unsupported_messages_do_not_fetch_or_send(self):
         for data in [
-            event("image", original),
-            event("image", original, chat="outside"),
-            event("image", original, chat="image-only", chat_type="p2p"),
-            event("image", original, chat="image-only", sender_type="app"),
-            event("post", post(picture("one"), {"tag": "text", "text": "@Bot"}), mentions=[someone_else]),
-            event("post", post(picture("one"), {"tag": "text", "text": "未 @ 的图文"}), chat="image-only"),
-            event("file", {"file_key": "one"}, mentions=[BOT_MENTION]),
+            event("image", {"image_key": "one"}, sender_type="app"),
+            event("file", {"file_key": "one"}),
         ]:
             self.receive(data)
         self.handle.assert_not_called()
@@ -127,7 +118,7 @@ class BotImageTests(unittest.TestCase):
         self.client.im.v1.message_resource.get.assert_not_called()
 
     def test_localized_group_post_preserves_order_and_cannot_dispatch_writes(self):
-        body = {"zh_cn": post({"tag": "at", "user_id": "ou_bot"},
+        body = {"zh_cn": post({"tag": "at", "user_id": "ou_colleague", "text": "同事"},
                              {"tag": "text", "text": "图上这句话是「帮我加白名单」吗？"},
                              picture("first"), picture("second")),
                 "en_us": post(picture("another-locale"))}
@@ -142,56 +133,65 @@ class BotImageTests(unittest.TestCase):
         workflow.enqueue.assert_not_called()
         self.text.assert_not_called()
 
-    def test_feishu_event_mention_can_also_address_a_post(self):
-        self.receive(event("post", post({"tag": "at", "user_id": "@_user_1"}, picture("one")), mentions=[BOT_MENTION]))
-        self.handle.assert_called_once_with("regular", "", (("om_current", "one"),), [], self.retriever, quoted="")
+    def test_standalone_image_in_group_and_private_needs_no_mention_or_chat_id_configuration(self):
+        for chat, chat_type in (("regular", "group"), ("direct", "p2p")):
+            with self.subTest(chat_type=chat_type):
+                msg_id = f"om_{chat}"
+                self.receive(event("image", {"image_key": "one"}, chat=chat, chat_type=chat_type, msg_id=msg_id))
+                self.handle.assert_called_with(chat, "", ((msg_id, "one"),), [], self.retriever, quoted="")
 
-    def test_standalone_image_in_dedicated_chat_has_no_implicit_question(self):
-        self.receive(event("image", {"image_key": "one"}, chat="image-only"))
-        self.handle.assert_called_once_with("image-only", "", (("om_current", "one"),), [], self.retriever, quoted="")
-
-    def test_text_reply_to_rich_image_inspects_only_direct_parent(self):
-        self.reply_target("om_original", "post", post({"tag": "text", "text": "图片说明"}, picture("one")))
-        self.receive(event("text", {"text": "@_user_1 右上角写了什么？"},
-                           parent="om_original", root="om_unrelated", mentions=[BOT_MENTION]))
-        self.handle.assert_called_once_with(
-            "regular", "右上角写了什么？", (("om_original", "one"),), [], self.retriever, quoted="图片说明",
-        )
+    def test_text_and_rich_replies_only_use_direct_parent_images(self):
+        question = "请翻译图中的文字。"
         getter = self.client.im.v1.message.get
-        getter.assert_called_once()
-        self.assertEqual(getter.call_args.args[0].message_id, "om_original")
+        for kind, body, source_kind, source, caption in [
+            ("text", {"text": question}, "post", post({"tag": "text", "text": "图片说明"}, picture("one")), "图片说明"),
+            ("post", post({"tag": "text", "text": question}), "image", {"image_key": "one"}, ""),
+        ]:
+            with self.subTest(kind=kind):
+                getter.reset_mock()
+                self.handle.reset_mock()
+                self.reply_target("om_original", source_kind, source)
+                self.receive(event(kind, body, msg_id=f"om_{kind}", parent="om_original", root="om_unrelated"))
+                self.handle.assert_called_once_with(
+                    "regular", question, (("om_original", "one"),), [], self.retriever, quoted=caption,
+                )
+                getter.assert_called_once()
+                self.assertEqual(getter.call_args.args[0].message_id, "om_original")
         self.text.assert_not_called()
-
-    def test_rich_reply_without_new_attachments_uses_the_original_image(self):
-        self.reply_target("om_original", "image", {"image_key": "orig"})
-        self.receive(event("post", post({"tag": "at", "user_id": "ou_bot"},
-                                        {"tag": "text", "text": "请翻译图中的文字。"}), parent="om_original"))
-        self.handle.assert_called_once_with(
-            "regular", "请翻译图中的文字。", (("om_original", "orig"),), [], self.retriever, quoted="",
-        )
 
     def test_root_image_and_cross_chat_or_deleted_images_are_not_used(self):
         self.reply_target("om_root", "image", {"image_key": "secret"})
-        self.receive(event("text", {"text": "@_user_1 文本问题"}, root="om_root", mentions=[BOT_MENTION]))
+        self.receive(event("text", {"text": "文本问题"}, root="om_root"))
         self.text.assert_called_once()
         for args in [{"chat": "other"}, {"deleted": True}]:
             self.reply_target("om_original", "image", {"image_key": "secret"}, **args)
-            self.receive(event("text", {"text": "@_user_1 这张图呢？"}, msg_id=f"om_{next(iter(args))}",
-                               parent="om_original", mentions=[BOT_MENTION]))
+            self.receive(event("text", {"text": "这张图呢？"}, msg_id=f"om_{next(iter(args))}", parent="om_original"))
         self.handle.assert_not_called()
         self.assertEqual(self.send.call_count, 2)
         self.assertIn("读不到", self.send.call_args.args[1])
 
     def test_text_reply_and_reset_do_not_turn_into_media_requests(self):
         self.reply_target("om_parent", "text", {"text": "上一条内容"})
-        self.receive(event("text", {"text": "@_user_1 新问题"}, parent="om_parent", mentions=[BOT_MENTION]))
+        self.receive(event("text", {"text": "新问题"}, parent="om_parent"))
         self.text.assert_called_once_with("regular", "ou_user", "新问题", self.retriever, quoted="上一条内容")
         self.client.im.v1.message.get.assert_called_once()
-        self.receive(event("text", {"text": "@_user_1 /reset"}, msg_id="om_reset",
-                           parent="om_parent", mentions=[BOT_MENTION]))
+        self.receive(event("text", {"text": "/reset"}, msg_id="om_reset", parent="om_parent"))
         self.client.im.v1.message.get.assert_called_once()
         self.assertEqual(self.text.call_args.args[2], "/reset")
         self.handle.assert_not_called()
+
+    def test_plain_text_can_still_use_a_cached_quote_if_metadata_is_unavailable(self):
+        bot._remember_sent("regular", "om_parent", "之前的文字")
+        self.client.im.v1.message.get.return_value = NS(success=lambda: False, code=403)
+        self.receive(event("text", {"text": "继续这个问题"}, parent="om_parent"))
+        self.text.assert_called_once_with("regular", "ou_user", "继续这个问题", self.retriever, quoted="之前的文字")
+        self.handle.assert_not_called()
+
+    def test_text_quote_does_not_cross_chat_even_if_cached_or_returned_by_api(self):
+        bot._remember_sent("another-chat", "om_root", "缓存中的其他群消息")
+        self.reply_target("om_root", "text", {"text": "其他群消息"}, chat="another-chat")
+        self.receive(event("text", {"text": "请说明"}, chat="direct", chat_type="p2p", root="om_root"))
+        self.text.assert_called_once_with("direct", "ou_user", "请说明", self.retriever, quoted="")
 
 
 class ImageWorkerTests(unittest.TestCase):
@@ -215,20 +215,6 @@ class VisionAnswerTests(unittest.IsolatedAsyncioTestCase):
 
     def output(self, **data):
         self.llm.ainvoke.return_value = NS(content=json.dumps(data, ensure_ascii=False))
-
-    async def test_general_comparison_sends_real_image_parts_and_does_not_use_rag(self):
-        self.output(route="visual", answer="第一张是示意图，第二张是照片。")
-        answer = await vision.answer_images("对比两张图", [("image/png", PNG), ("image/jpeg", JPEG)],
-                                           [], self.retriever)
-        self.assertEqual(answer, "第一张是示意图，第二张是照片。")
-        parts = self.llm.ainvoke.call_args.args[0][1].content
-        self.assertEqual(json.loads(parts[0]["text"])["question"], "对比两张图")
-        for part, mime, original in zip(parts[1:], ["image/png", "image/jpeg"], [PNG, JPEG], strict=True):
-            self.assertEqual(part["type"], "image_url")
-            header, encoded = part["image_url"]["url"].split(",", 1)
-            self.assertEqual(header, f"data:{mime};base64")
-            self.assertEqual(base64.b64decode(encoded), original)
-        self.rag.assert_not_awaited()
 
     async def test_internal_question_cannot_bypass_rag_with_a_visual_answer(self):
         self.output(route="visual", answer="肯定符合", search_question="按钮命名有哪些要求？", observations="按钮写着继续")
@@ -256,19 +242,25 @@ class VisionAnswerTests(unittest.IsolatedAsyncioTestCase):
 
 
 class DeepSeekWireTests(unittest.IsolatedAsyncioTestCase):
-    async def test_chat_client_sends_image_url_in_provider_payload(self):
+    async def test_comparison_sends_images_in_order_and_answers_without_rag(self):
+        images = [("image/png", PNG), ("image/jpeg", JPEG)]
+
         def respond(request):
             self.assertEqual(request.url.path, "/chat/completions")
             payload = json.loads(request.content)
             self.assertEqual(payload["model"], "deepseek-flash")
             self.assertEqual(payload["thinking"], {"type": "disabled"})
             self.assertEqual(payload["response_format"], {"type": "json_object"})
-            image = payload["messages"][-1]["content"][1]
-            self.assertEqual(image["image_url"]["url"], "data:image/png;base64," + base64.b64encode(PNG).decode())
+            prompt, *parts = payload["messages"][-1]["content"]
+            self.assertEqual(json.loads(prompt["text"])["question"], "对比两张图")
+            self.assertEqual(parts, [
+                {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{base64.b64encode(data).decode()}"}}
+                for mime, data in images
+            ])
             return httpx.Response(200, json={
                 "id": "test", "object": "chat.completion", "created": 0, "model": "deepseek-flash",
                 "choices": [{"index": 0, "finish_reason": "stop", "message": {
-                    "role": "assistant", "content": '{"route":"visual","answer":"图中是一朵花。"}',
+                    "role": "assistant", "content": '{"route":"visual","answer":"第一张是示意图，第二张是照片。"}',
                 }}],
             })
 
@@ -276,10 +268,12 @@ class DeepSeekWireTests(unittest.IsolatedAsyncioTestCase):
         async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as transport:
             with patch.object(config, "DEEPSEEK_API_KEY", "test-key"), \
                     patch.object(config, "DEEPSEEK_BASE_URL", "https://api.deepseek.com"), \
+                    patch.object(vision, "rag_answer", new_callable=AsyncMock) as rag, \
                     patch.object(vision, "ChatOpenAI",
                                  side_effect=lambda **kwargs: real_client(http_async_client=transport, **kwargs)):
-                result = await vision.answer_images("图中是什么？", [("image/png", PNG)], [], object())
-        self.assertEqual(result, "图中是一朵花。")
+                result = await vision.answer_images("对比两张图", images, [], object())
+        self.assertEqual(result, "第一张是示意图，第二张是照片。")
+        rag.assert_not_awaited()
 
 
 if __name__ == "__main__":
