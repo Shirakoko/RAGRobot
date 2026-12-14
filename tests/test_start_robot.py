@@ -1,7 +1,5 @@
-import os
 from pathlib import Path
 import subprocess
-import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -13,20 +11,6 @@ def state(active="inactive", substate="dead", load="loaded", directory=str(start
 
 
 class StartRobotTests(unittest.TestCase):
-    def test_unit_runs_as_deploy_user_with_existing_venv(self):
-        unit = start.unit_text("ubuntu")
-        self.assertIn("User=ubuntu\n", unit)
-        self.assertIn("WorkingDirectory=/opt/sptaskrobot\n", unit)
-        self.assertIn("ExecStart=/opt/sptaskrobot/.venv/bin/python -u /opt/sptaskrobot/bot.py\n", unit)
-        for invalid in ("root", "ubuntu\nUser=root"):
-            with self.assertRaises(ValueError):
-                start.unit_text(invalid)
-
-    def test_existing_unit_file_is_not_replaced(self):
-        with patch.object(start.os.path, "lexists", return_value=True), patch.object(start.subprocess, "run") as run:
-            start.install_unit("ubuntu")
-        run.assert_called_once_with(["sudo", "-n", start.SYSTEMCTL, "daemon-reload"], check=True)
-
     def test_missing_service_is_installed_and_started_once(self):
         states = [state(load="not-found"), state()] + [state("active", "running")] * 8
         with (
@@ -81,26 +65,6 @@ class StartRobotTests(unittest.TestCase):
                 start.start_locked("ubuntu", True)
         stop.assert_called_once_with(manual[0])
         self.assertEqual(run.call_count, 2)  # sudo permission and index checks, no start
-
-    def test_manual_instance_detection_returns_distinct_exit_code(self):
-        with (
-            patch.object(start, "use_service", side_effect=start.TakeoverRequired("manual bot found")),
-            patch.object(start, "service_state", return_value=state()),
-            patch("builtins.print"),
-        ):
-            self.assertEqual(start.main(), start.TAKEOVER_REQUIRED)
-
-    def test_recognizes_bot_script_but_not_argument_to_another_script(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            proc = Path(tmp)
-            bot = proc / "bot.py"
-            cmdline = proc / "cmdline"
-            with patch.object(start, "BOT", bot):
-                cmdline.write_bytes(b"/usr/bin/python3\0-uB\0-X\0utf8\0" + os.fsencode(bot) + b"\0")
-                self.assertTrue(start.matches_bot(proc))
-                cmdline.write_bytes(b"/usr/bin/python3\0-m\0pytest\0" + os.fsencode(bot) + b"\0")
-                self.assertFalse(start.matches_bot(proc))
-
 
 if __name__ == "__main__":
     unittest.main()

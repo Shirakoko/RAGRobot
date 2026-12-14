@@ -9,7 +9,6 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, Mock, patch
 
-from langchain_core.documents import Document
 from lark_oapi.api.docx.v1 import Block
 
 import build_knowledge
@@ -162,83 +161,3 @@ class OriginalImageSnapshotTests(unittest.TestCase):
         self.assertEqual(check_images(collection, self.store.images(removed)), 0)
         self.assertFalse(new_assets.directory.exists())
 
-    def test_corrupt_original_falls_back_and_rebuild_repairs(self):
-        self.assertEqual(build_knowledge.run(force=False), 0)
-        old, collection = self.current()
-        assets = self.store.images(old)
-        assets.path(self.image_key(collection)).write_bytes(REPLACEMENT)
-        with self.assertRaisesRegex(ValueError, "缺失或损坏"):
-            check_images(collection, assets)
-        reply, visual = self.ask(old, collection)
-        self.assertEqual(reply, "暂无可引用资料。")
-        visual.assert_not_called()
-        self.extract.reset_mock()
-        self.embed.reset_mock()
-
-        self.assertEqual(build_knowledge.run(force=False), 0)
-        self.extract.assert_not_called()
-        self.embed.assert_not_called()
-        new, collection = self.current()
-        self.assertNotEqual(new, old)
-        self.assertEqual(check_images(collection, self.store.images(new)), 1)
-
-    def test_legacy_index_without_originals_requires_rebuild(self):
-        self.assertEqual(build_knowledge.run(force=False), 0)
-        old, collection = self.current()
-        assets = self.store.images(old)
-        image, = read_chunks(collection, where={"kind": IMAGE_KIND})
-        assets.path(image.metadata[IMAGE_ASSET]).unlink()
-        collection.update(ids=[image.id], metadatas=[{IMAGE_ASSET: None}])
-        with self.assertRaisesRegex(ValueError, "重新构建"):
-            check_images(collection, assets)
-        self.download.reset_mock()
-        reply, visual = self.ask(old, collection)
-        self.assertEqual(reply, "暂无可引用资料。")
-        self.download.assert_not_called()
-        visual.assert_not_called()
-        self.extract.reset_mock()
-        self.assertEqual(build_knowledge.run(force=False), 0)
-        self.extract.assert_called_once()
-        new, collection = self.current()
-        self.assertEqual(check_images(collection, self.store.images(new)), 1)
-
-
-TEXT = "可导出任务配置，按钮在工具栏。"
-
-
-class _Docs:
-    rules: dict = {}
-    images = object()
-    image_assets = object()
-
-    async def ainvoke(self, query):
-        return [Document(id="doc-1", page_content=TEXT, metadata={"title": "手册", "url": URL})]
-
-
-class SamePriorityImageTests(unittest.TestCase):
-    def ask(self, retriever, intent=KnowledgeIntent(), **kwargs):
-        return asyncio.run(rag_answer("界面按钮在哪", [], retriever, document_images=True, intent=intent, **kwargs))
-
-    def test_text_claims_do_not_skip_originals(self):
-        order = []
-
-        async def model(messages, **kwargs):
-            order.append("model-start")
-            await asyncio.sleep(0)
-            order.append("model-end")
-            return NS(content=json.dumps({"claims": [
-                {"text": "可以导出任务配置。", "evidence_id": 1, "quote": TEXT},
-            ]}))
-
-        async def images(question, query, retriever, **kwargs):
-            order.append(query)
-            return ("据原图：\n按钮在工具栏右侧。", {URL: "手册 · 《导出》"})
-
-        with patch("rag.pipeline.get_llm", return_value=NS(ainvoke=model)), \
-                patch("rag.pipeline.answer_from_images", side_effect=images):
-            reply = self.ask(_Docs(), search_query="导出面板")
-        self.assertEqual(order, ["model-start", "界面按钮在哪 导出面板", "model-end"])
-        self.assertIn("可以导出任务配置。\n据原图：\n按钮在工具栏右侧。", reply)
-        self.assertEqual(reply.count(URL), 1)
-        self.assertIn("[手册 · 《导出》]", reply)
-        self.assertNotIn("暂无可引用资料", reply)

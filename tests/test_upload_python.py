@@ -28,15 +28,15 @@ class CodeUploadTests(unittest.TestCase):
                     entry.size = len(data)
                     archive.addfile(entry, io.BytesIO(data))
 
-    def test_accepts_app_source_and_checks_python(self):
-        self.pack([("bot.py", b"x = 1\n"), ("config.py", b""),
-                   ("document_actions/check_whitelist/workflow.py", b"def f(): pass\n")])
-        self.assertEqual(len(apply_python.read_bundle(self.bundle)), 3)
+    def test_validates_bundle_paths_and_python_syntax(self):
+        files = [("bot.py", b"x = 1\n"), ("config.py", b"")]
+        self.pack(files)
+        self.assertEqual(len(apply_python.read_bundle(self.bundle)), 2)
+
         self.pack([("bot.py", b"def :\n"), ("config.py", b"")])
         with self.assertRaisesRegex(ValueError, "Invalid Python source: bot.py"):
             apply_python.read_bundle(self.bundle)
 
-    def test_rejects_other_paths_links_and_duplicates(self):
         for extra in [("../config.py", b""), (".env", b""), ("rag/linked.py", None),
                       ("bot.py", b"")]:
             with self.subTest(extra=extra):

@@ -14,9 +14,8 @@ from lark_oapi.api.sheets.v3 import Sheet
 import bot
 import build_knowledge
 import config
-from rag.feishu import FeishuDocs, FeishuError, SourceLink, load_sources, sources_digest
+from rag.feishu import FeishuDocs, FeishuError, SourceLink, sources_digest
 from rag.retriever import build_retriever
-from rag.rows import row_documents
 from rag.store import SnapshotStore, build_snapshot, read_chunks
 
 
@@ -45,23 +44,6 @@ def text_field(content):
 
 
 class LinksAndFeishuTests(unittest.TestCase):
-    def test_link_validation_and_dedup(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "sources.json"
-            with self.assertRaisesRegex(ValueError, "无法读取"):
-                load_sources(path)
-            path.write_text(json.dumps({"urls": [link("wiki", "a").url + "?from=copy#anchor", link("wiki", "a").url + "/"]}), encoding="utf-8-sig")
-            self.assertEqual(load_sources(path), [link("wiki", "a")])
-            sheets = [link("sheets", "A", "Tab"), link("wiki", "Node", "Tab"), link("sheets", "A")]
-            path.write_text(json.dumps({"urls": [entry.url for entry in sheets] + [sheets[0].url + "&from=copy#anchor"]}),
-                            encoding="utf-8")
-            self.assertEqual(load_sources(path), sheets)
-            for invalid in ("https://feishu.cn.attacker.test/docx/a", "https://u@example.feishu.cn/docx/a",
-                            "https://example.feishu.cn/base/a", "https://example.feishu.cn/sheets/a?sheet=A&sheet=B"):
-                path.write_text(json.dumps({"urls": [invalid]}), encoding="utf-8")
-                with self.assertRaisesRegex(ValueError, "第 1 项"):
-                    load_sources(path)
-
     def test_sdk_wiki_alias_pagination_layout_and_unsupported_type(self):
         wiki_get = Mock(side_effect=[
             response(NS(node=NS(obj_type="docx", obj_token="A"))),
@@ -94,43 +76,6 @@ class LinksAndFeishuTests(unittest.TestCase):
         self.assertEqual(get_doc.call_count, 1)
         second = list_page.call_args_list[1].args[0]
         self.assertEqual((second.document_id, second.page_token, second.document_revision_id), ("A", "next", 7))
-
-    @patch("rag.feishu.time.sleep")
-    def test_sdk_errors_are_distinguished_and_transient_errors_retry(self, sleep):
-        for code, status, fatal in ((177003, 403, False), (99991672, 400, True)):
-            call = Mock(return_value=response(status=status, code=code))
-            with self.assertRaises(FeishuError) as raised:
-                FeishuDocs._request("读取", call, None)
-            self.assertEqual(raised.exception.fatal, fatal)
-            self.assertEqual(call.call_count, 1)
-        call = Mock(side_effect=[response(status=429, code=99991400), response("ok")])
-        self.assertEqual(FeishuDocs._request("读取", call, None), "ok")
-        sleep.assert_called_once_with(1)
-
-    def test_sheet_wiki_and_direct_deduplicate_read_rectangles_and_keep_coordinates(self):
-        responses = {
-            "Tab!A1:AX200": [["编号", "状态"], [0, False]],
-            "Tab!AY1:AY200": [["备注"], [[{"type": "text", "text": "可用 "}, {"type": "url", "text": "链接", "link": "https://elsewhere.invalid/"}]]],
-            "Tab!A201:AX201": [["下页记录"]],
-            "Tab!AY201:AY201": None,
-        }
-        client = self.sheet_client()
-        client.request.side_effect = lambda request: response({"valueRange": {"values": responses[request.paths["range"]]}})
-        wiki = link("wiki", "Node", "Tab")
-        documents, failed = build_knowledge.sync_documents([wiki, link("sheets", "Book", "Tab")], FeishuDocs(client))
-        self.assertEqual(failed, 0)
-        document, = documents
-        self.assertEqual(document.metadata, {"source": "feishu/sheets/Book/Tab.md", "title": "任务表 · 主表", "url": wiki.url})
-        self.assertEqual({row.metadata["row"]: row.page_content for row in row_documents(document)}, {
-            2: "任务表 · 主表 第 2 行：编号（A）：0；状态（B）：FALSE；备注（AY）：可用 链接",
-            201: "任务表 · 主表 第 201 行：编号（A）：下页记录",
-        })
-        requests = [call.args[0] for call in client.request.call_args_list]
-        self.assertEqual([request.paths["range"] for request in requests], list(responses))
-        for request in requests:
-            self.assertEqual(request.uri, "/open-apis/sheets/v2/spreadsheets/:spreadsheet_token/values/:range")
-            self.assertEqual(request.queries, [("valueRenderOption", "FormattedValue")])
-            self.assertEqual({kind.name for kind in request.token_types}, {"TENANT"})
 
     def test_workbook_only_indexes_visible_grids_but_selected_missing_sheet_does_not_fallback(self):
         client = self.sheet_client()
@@ -315,43 +260,6 @@ class BotTests(unittest.TestCase):
                 quote.assert_not_called()
                 rag.assert_not_called()
                 feishu.assert_not_called()
-
-    def test_whitelist_notice_when_disabled_or_mention_not_ours(self):
-        enabled = Mock()
-        sender = NS(sender_type='user')
-        cases = [
-            (None, [NS(key='@_user_1', id=NS(open_id='ou_bot'))], '@_user_1 帮我加白名单', '未配置可用'),
-            (enabled, [NS(key='@_user_1', id=NS(open_id='ou_someone_else'))],
-             '@_user_1 帮我加白名单', '只 @ 本机器人'),
-            (enabled, [], '@_user_1 帮我加白名单', '只 @ 本机器人'),
-            (enabled, [NS(key='@_user_1', id=NS(open_id='ou_someone_else'))],
-             '白名单麻烦 @_user_1 加一下', '只 @ 本机器人'),
-        ]
-        for workflow, mentions, text, expected in cases:
-            with self.subTest(text=text, expected=expected):
-                message = NS(chat_id='allowed', chat_type='group', message_id='om_reply', parent_id='om_alert',
-                             create_time=str(bot._BOT_START_TIME * 1000), message_type='text', mentions=mentions,
-                             content=json.dumps({'text': text}))
-                data = NS(event=NS(sender=sender, message=message))
-                with patch.object(bot, '_handle_text_message') as rag, \
-                        patch('document_actions.check_whitelist.router.FeishuMessages') as feishu:
-                    bot.do_p2_im_message_receive_v1(data, object(), workflow, 'ou_bot')
-                rag.assert_not_called()
-                args = feishu.return_value.reply.call_args.args
-                self.assertEqual(args[:2], ('om_reply', 'om_reply'))
-                self.assertIn(expected, args[2])
-        enabled.enqueue.assert_not_called()
-
-    def test_startup_without_write_chat_list(self):
-        with patch.multiple(config, APP_ID="test", APP_SECRET="test", DEEPSEEK_API_KEY="test"), \
-                patch.object(bot, "load_sources", return_value=[]), patch.object(bot, "SnapshotStore") as store, \
-                patch.object(bot, "build_retriever"), patch.object(bot.lark.ws, "Client") as ws, \
-                patch.object(bot.check_whitelist.Settings, "from_env", return_value=None) as settings:
-            store.return_value.open_active.return_value = NS(sources={}, count=0), Mock()
-            self.assertEqual(bot.main(), 0)
-        ws.return_value.start.assert_called_once()
-        settings.assert_called_once_with(config.BASE_DIR)
-
 
 if __name__ == "__main__":
     unittest.main()

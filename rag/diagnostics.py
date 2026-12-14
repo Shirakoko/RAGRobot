@@ -384,8 +384,7 @@ async def _operational_advice(trace: Trace, retriever: object) -> str:
     question = _doc_question(trace)
     if not question:
         return ""
-    reply = await rag_answer(question, [], retriever, intent=KnowledgeIntent(mode="fix", detailed=True),
-                             search_query=question, document_images=True)
+    reply = await rag_answer(question, [], retriever, intent=KnowledgeIntent(mode="fix"), search_query=question)
     body = reply.strip()
     if not body or body in {NO_EVIDENCE, BAD_OUTPUT}:
         return ""

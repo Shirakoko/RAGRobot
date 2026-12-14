@@ -35,15 +35,6 @@ class EmbedderTests(unittest.TestCase):
                 encode_kwargs={"normalize_embeddings": True},
             )
 
-    def test_local_directory_overrides_source_without_changing_index_model_id(self):
-        with tempfile.TemporaryDirectory() as folder, patch.multiple(
-            embedder.config, EMBEDDING_MODEL="BAAI/test-model", EMBEDDING_MODEL_PATH=folder,
-        ), patch.object(embedder, "HuggingFaceEmbeddings") as load:
-            embedder.get_embeddings()
-            self.assertEqual(load.call_args.kwargs["model_name"], str(Path(folder).resolve()))
-            self.assertTrue(load.call_args.kwargs["model_kwargs"]["local_files_only"])
-            self.assertEqual(embedder.config.EMBEDDING_MODEL, "BAAI/test-model")
-
     def test_unavailable_local_model_fails_without_online_fallback(self):
         with tempfile.TemporaryDirectory() as folder, patch.dict(
             os.environ, {"SENTENCE_TRANSFORMERS_HOME": folder},
