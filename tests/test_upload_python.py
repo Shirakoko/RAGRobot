@@ -106,66 +106,53 @@ class CodeUploadTests(unittest.TestCase):
         self.assertTrue(dir_link.is_symlink())
         self.assertEqual(target.read_bytes(), b"untouched\n")
 
-    def test_rolls_back_partially_applied_update(self):
-        (self.root / "bot.py").write_bytes(b"old\n")
-        (self.root / "config.py").write_bytes(b"old_config\n")
-        files = {"bot.py": b"new\n", "rag/new.py": b"", "config.py": b"new_config\n"}
+    def test_rolls_back_source_snapshot_on_replace_or_delete_failure(self):
         replace = apply_python.os.replace
-
-        def fail_at_config(src, dst):
-            if dst.name == "config.py":
-                raise OSError("simulated replace failure")
-            return replace(src, dst)
-
-        with patch.object(apply_python.os, "replace", side_effect=fail_at_config):
-            with self.assertRaisesRegex(RuntimeError, "rolled back"):
-                apply_python.apply_files(self.root, files)
-        self.assertEqual((self.root / "bot.py").read_bytes(), b"old\n")
-        self.assertEqual((self.root / "config.py").read_bytes(), b"old_config\n")
-        self.assertFalse((self.root / "rag/new.py").exists())
-
-    def test_rolls_back_writes_and_deletions_when_a_deletion_fails(self):
-        (self.root / "bot.py").write_bytes(b"old\n")
-        (self.root / "config.py").write_bytes(b"same\n")
-        (self.root / "rag/nested").mkdir(parents=True)
-        first = self.root / "rag/nested/first.py"
-        second = self.root / "rag/nested/second.py"
-        first.write_bytes(b"first\n")
-        second.write_bytes(b"second\n")
-        files = {"bot.py": b"new\n", "config.py": b"same\n", "utils/new.py": b""}
         unlink = Path.unlink
+        original = {
+            "bot.py": b"old\n", "config.py": b"old_config\n",
+            "rag/nested/first.py": b"first\n", "rag/nested/second.py": b"second\n",
+        }
+        files = {"bot.py": b"new\n", "utils/new.py": b"", "config.py": b"new_config\n"}
 
-        def fail_at_second(path, *args, **kwargs):
-            if path == second:
-                self.assertFalse(first.exists())
-                raise OSError("simulated deletion failure")
-            return unlink(path, *args, **kwargs)
+        for operation in ("replace", "delete"):
+            with self.subTest(operation=operation):
+                root = self.root / operation
+                for name, data in original.items():
+                    path = root / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(data)
 
-        with patch.object(Path, "unlink", fail_at_second):
-            with self.assertRaisesRegex(RuntimeError, "rolled back"):
-                apply_python.apply_files(self.root, files)
+                def replace_file(src, dest):
+                    if operation == "replace" and dest == root / "config.py":
+                        raise OSError("simulated replace failure")
+                    return replace(src, dest)
 
-        self.assertEqual(first.read_bytes(), b"first\n")
-        self.assertEqual(second.read_bytes(), b"second\n")
-        self.assertEqual((self.root / "bot.py").read_bytes(), b"old\n")
-        self.assertFalse((self.root / "utils/new.py").exists())
+                def delete_file(path, *args, **kwargs):
+                    if operation == "delete" and path == root / "rag/nested/second.py":
+                        self.assertFalse((root / "rag/nested/first.py").exists())
+                        raise OSError("simulated delete failure")
+                    return unlink(path, *args, **kwargs)
 
-    def test_refuses_active_service(self):
-        with patch.object(apply_python.subprocess, "run") as systemctl:
-            systemctl.return_value.stdout = "active\n"
-            with self.assertRaisesRegex(RuntimeError, "Stop the bot"):
-                apply_python.ensure_bot_stopped(self.root)
+                with patch.object(apply_python.os, "replace", replace_file), patch.object(Path, "unlink", delete_file):
+                    with self.assertRaisesRegex(RuntimeError, f"rolled back.*simulated {operation} failure"):
+                        apply_python.apply_files(root, files)
+                for name, data in original.items():
+                    self.assertEqual((root / name).read_bytes(), data, name)
+                self.assertFalse((root / "utils/new.py").exists())
 
-    def test_refuses_manually_started_bot_without_service(self):
+    def test_refuses_upload_while_service_or_manual_bot_is_running(self):
         proc = self.root / "proc"
-        process = proc / "123"
-        process.mkdir(parents=True)
-        cmdline = process / "cmdline"
-        cmdline.write_bytes(b"python\0-u\0" + os.fsencode(self.root / "bot.py") + b"\0")
-        with patch.object(apply_python.subprocess, "run") as systemctl:
-            systemctl.return_value.stdout = "inactive\n"
-            with self.assertRaisesRegex(RuntimeError, "Cloud bot is running"):
-                apply_python.ensure_bot_stopped(self.root, proc)
+        proc.mkdir()
+        for state, message in (("active", "Stop the bot"), ("inactive", "Cloud bot is running")):
+            with self.subTest(service_state=state), patch.object(apply_python.subprocess, "run") as systemctl:
+                if state == "inactive":
+                    process = proc / "123"
+                    process.mkdir()
+                    (process / "cmdline").write_bytes(b"python\0-u\0" + os.fsencode(self.root / "bot.py") + b"\0")
+                systemctl.return_value.stdout = state + "\n"
+                with self.assertRaisesRegex(RuntimeError, message):
+                    apply_python.ensure_bot_stopped(self.root, proc)
 
 
 if __name__ == "__main__":

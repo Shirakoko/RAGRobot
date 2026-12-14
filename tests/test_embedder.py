@@ -44,28 +44,26 @@ class EmbedderTests(unittest.TestCase):
             self.assertTrue(load.call_args.kwargs["model_kwargs"]["local_files_only"])
             self.assertEqual(embedder.config.EMBEDDING_MODEL, "BAAI/test-model")
 
-    def test_missing_cache_gives_actionable_error_without_online_retry(self):
+    def test_unavailable_local_model_fails_without_online_fallback(self):
         with tempfile.TemporaryDirectory() as folder, patch.dict(
             os.environ, {"SENTENCE_TRANSFORMERS_HOME": folder},
-        ), patch.multiple(
-            embedder.config, EMBEDDING_MODEL=embedder.config.DEFAULT_EMBEDDING_MODEL, EMBEDDING_MODEL_PATH="",
-        ), patch.object(embedder, "HuggingFaceEmbeddings") as load:
-            with self.assertRaisesRegex(embedder.EmbeddingLoadError, "模型缓存.*EMBEDDING_MODEL_PATH") as caught:
-                embedder.get_embeddings()
-            self.assertIsInstance(caught.exception.__cause__, FileNotFoundError)
-            load.assert_not_called()
-
-    def test_invalid_local_model_directory_does_not_fall_back(self):
-        with tempfile.TemporaryDirectory() as folder:
-            (Path(folder) / "config.json").write_text("{}", encoding="utf-8")
-            for path, explanation in ((Path(folder) / "missing", "EMBEDDING_MODEL_PATH.*missing"),
-                                      (Path(folder), "包含完整模型")):
-                with self.subTest(path=path.name), patch.multiple(
+        ):
+            directory = Path(folder) / "incomplete"
+            directory.mkdir()
+            (directory / "config.json").write_text("{}", encoding="utf-8")
+            for scenario, path, explanation in (
+                ("missing cache", "", "模型缓存.*EMBEDDING_MODEL_PATH"),
+                ("missing directory", str(Path(folder) / "missing"), "EMBEDDING_MODEL_PATH.*missing"),
+                ("incomplete directory", str(directory), "包含完整模型"),
+            ):
+                with self.subTest(scenario=scenario), patch.multiple(
                     embedder.config, EMBEDDING_MODEL=embedder.config.DEFAULT_EMBEDDING_MODEL,
-                    EMBEDDING_MODEL_PATH=str(path),
+                    EMBEDDING_MODEL_PATH=path,
                 ), patch.object(embedder, "HuggingFaceEmbeddings") as load:
-                    with self.assertRaisesRegex(embedder.EmbeddingLoadError, explanation):
+                    with self.assertRaisesRegex(embedder.EmbeddingLoadError, explanation) as caught:
                         embedder.get_embeddings()
+                    if not path:
+                        self.assertIsInstance(caught.exception.__cause__, FileNotFoundError)
                     load.assert_not_called()
 
 

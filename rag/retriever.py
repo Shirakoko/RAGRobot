@@ -11,6 +11,7 @@ from langchain_core.retrievers import BaseRetriever
 
 from rag.doc_images import IMAGE_KIND
 from rag.embedder import get_embeddings
+from rag.image_assets import ImageAssets
 from rag.rows import ActionTable
 from rag.store import read_chunks
 
@@ -71,6 +72,7 @@ class GroundedRetriever:
     table: ActionTable
     rules: dict[str, list[Document]]
     images: BaseRetriever | None = None
+    image_assets: ImageAssets | None = None
 
     @classmethod
     def create(cls, semantic: BaseRetriever, documents: list[Document]):
@@ -93,7 +95,8 @@ class GroundedRetriever:
         return await self.semantic.ainvoke(query)
 
 
-def build_retriever(collection, count: int, *, embed_query=None) -> GroundedRetriever:
+def build_retriever(collection, count: int, *, embed_query=None,
+                    image_assets: ImageAssets | None = None) -> GroundedRetriever:
     pool_size = max(1, config.RAG_TOP_K) * 3
     query_embedding = embed_query or (lambda query: get_embeddings().embed_query(query))
     documents = read_chunks(collection) if count else []
@@ -123,4 +126,5 @@ def build_retriever(collection, count: int, *, embed_query=None) -> GroundedRetr
 
     retriever = GroundedRetriever.create(hybrid(vector, texts, pool_size), texts)
     retriever.images = hybrid(image_vector, images, 8, 4)
+    retriever.image_assets = image_assets
     return retriever

@@ -8,6 +8,8 @@ from dataclasses import dataclass
 
 from langchain_core.documents import Document
 
+from rag.intent import ActionLookup
+
 
 class SheetDocument(Document):
     grid: dict[int, dict[int, str]]
@@ -54,31 +56,7 @@ def row_documents(sheet: SheetDocument) -> list[Document]:
     return rows
 
 
-_FAMILIES = (
-    ("能否配存档", r"存档|savepoint|supports?save", ("存档", "savepoint", "supportsave", "cansave")),
-    ("回滚是否重置进度", r"回滚.{0,8}重置|rollback\s*reset", ("回滚是否重置进度", "rollbackreset")),
-    ("回滚能否越过", r"回滚.{0,8}越过|rollback\s*skip", ("回滚能否越过", "rollbackskip")),
-    ("Action功能描述", r"做什么|什么作用|功能描述|action作用|description", ("action功能描述", "action作用", "description")),
-)
-_COLUMN = re.compile(r"(?<![a-z])([a-z]{1,3})\s*列", re.I)
-_NAMED = re.compile(r"字段(?:名)?\s*[:：]?\s*[「“\"'\x60]?([a-z][a-z0-9_.]*|[\u4e00-\u9fff]{1,24}(?=[」”\"'\x60]))", re.I)
-_INTENT = re.compile(r"是否|能否|可不可以|支不支持|能不能|能.{0,2}吗|什么|多少|哪个|哪[里列]|怎么[知道查]|[?？]|查(?:一?下)?|字段|列")
-_ACTION = re.compile(r"action\b|actionid|客户端动作|服务端动作|服务器动作", re.I)
-_FOLLOWUP = re.compile(r"^(?:那|那么|还有)?\s*(?:[0-9]+|这两个|这条|它们?)\s*(?:呢|怎么样)[?？。]?$")
-_ROW_REF = re.compile(r"第\s*([0-9]+)\s*行")
-_OTHER_NUMBER = re.compile(r"(?:任务(?:编号|id)?|step(?:\s*id)?|questmain|poiquest|wanted|dailytask|第)"
-                           r"\s*[:#]?\s*[0-9]+", re.I)
-
-
-def _side(text: str) -> set[str]:
-    return {side for side, pattern in (("客户端", r"客户端|\bclient\b"), ("服务端", r"服务器|服务端|\bserver\b"))
-            if re.search(pattern, text, re.I)}
-
-
-def _ids(text: str) -> list[str]:
-    text = _OTHER_NUMBER.sub(" ", unicodedata.normalize("NFKC", text))
-    text = re.sub(r"(?:action\s*id|action)\s*[:=#]?\s*(?=[0-9])", " ", text, flags=re.I)
-    return list(dict.fromkeys(re.findall(r"(?<![0-9a-z_.#-])[0-9]{1,20}(?![0-9a-z_.#-])", text, re.I)))
+_DESCRIPTION_FIELDS = {"action功能描述", "action作用", "description"}
 
 
 @dataclass(frozen=True)
@@ -99,77 +77,29 @@ class ActionTable:
             self.fields.update(name for h, alias, _ in cells.values() for name in (h, alias) if name)
         self.fields = sorted(self.fields, key=lambda name: (-len(name), name))
 
-    def answer(self, question: str, clues: list[str]) -> RowAnswer | None:
-        question = unicodedata.normalize("NFKC", question)
-        column = _COLUMN.search(question)
-        named = _NAMED.search(question)
-        families = [family for family in _FAMILIES if re.search(family[1], question, re.I)]
-        names = []
-        for field in self.fields:
-            if len(field) < (3 if field.isascii() else 2) or norm(field) in {"actionid", "类型代号(配置在server_target_type)"}:
-                continue
-            pattern = r"(?<![a-z0-9_])" + re.escape(field) + r"(?![a-z0-9_])" if field.isascii() else re.escape(field)
-            if re.search(pattern, question, re.I) and not any(norm(field) in norm(name) for name in names):
-                names.append(field)
-        ids = _ids(question)
-        sides = _side(question)
-        action = bool(_ACTION.search(question) or sides)
-        relevant_clues = [clue for clue in clues if _ACTION.search(clue)]
-        followup = _FOLLOWUP.fullmatch(question.strip())
-        if followup:
-            for clue in clues:
-                candidate = [family for family in _FAMILIES if re.search(family[1], clue, re.I)]
-                if candidate and (relevant_clues or _ids(clue)):
-                    families, action = candidate, True
-                    break
-        if not action and (families or names or named or column):
-            action = bool(relevant_clues or ids and families and families[0][0] != "Action功能描述")
-        if not action or not (followup or _INTENT.search(question)) or not (ids or named or column or names or families):
-            return None
-        if re.search(r"怎么修|如何修|怎么配置|如何配置|配置方法|为什么|什么是|工作原理", question):
-            return None
-        if not ids and re.search(r"这[个条两些]|它[们俩]?|刚才|上面", question):
-            for clue in relevant_clues:
-                referred = _ids(clue)
-                if len(referred) == 1 or (len(referred) == 2 and re.search(r"这两个|它俩", question)):
-                    ids = referred
-                    break
-        if not ids:
+    def answer(self, lookup: ActionLookup) -> RowAnswer:
+        if not lookup.ids:
             return RowAnswer("要查哪个 ActionID？")
-        if len(ids) > 10:
+        if len(lookup.ids) > 10:
             return RowAnswer("一次可查 10 个 ActionID，请分批发送。")
-        if not sides:
-            for clue in relevant_clues:
-                clue_sides = _side(clue)
-                if len(clue_sides) == 1:
-                    sides = clue_sides
-                    break
+        wanted = {norm(field) for field in lookup.fields}
+        sheet = norm(lookup.sheet)
 
-        def selected(cells):
-            if column:
-                col = column[1].upper()
-                return [col] if col in cells else []
-            if named or (names and not families):
-                keys = {norm(named[1])} if named else {norm(name) for name in names}
-                direct = [c for c, (h, alias, _) in cells.items() if keys & {norm(h), norm(alias)}]
-                if direct or named:
-                    return direct
-            wanted = families or [_FAMILIES[-1]]
+        def selected(cells, *, fallback=True):
+            keys = wanted or (_DESCRIPTION_FIELDS if fallback and not lookup.columns else set())
             return [c for c, (h, alias, _) in cells.items()
-                    if any(term in norm(label) for _, _, terms in wanted for term in terms for label in (h, alias))]
+                    if c in lookup.columns or keys & {norm(h), norm(alias)}]
 
         found = []
         issues = []
-        for key in ids:
+        for key in lookup.ids:
             rows = [(doc, cells) for doc, cells in self.by_id.get(key, ())
-                    if not sides or doc.metadata["action_side"] in sides]
-            if row_ref := _ROW_REF.search(question):
-                rows = [(doc, cells) for doc, cells in rows if doc.metadata["row"] == int(row_ref[1])]
-            specified = [(doc, cells) for doc, cells in rows if norm(doc.metadata["title"]) in norm(question)]
-            if specified:
-                rows = specified
-            if not sides and len(rows) > 1:
-                with_field = [(doc, cells) for doc, cells in rows if selected(cells)] if (families or names or named or column) else rows
+                    if (not lookup.sides or doc.metadata["action_side"] in lookup.sides)
+                    and (lookup.row is None or doc.metadata["row"] == lookup.row)
+                    and (not sheet or sheet in {norm(doc.metadata["title"]),
+                                                 norm(doc.metadata["title"].rsplit("·", 1)[-1])})]
+            if not lookup.sides and len(rows) > 1:
+                with_field = [(doc, cells) for doc, cells in rows if selected(cells, fallback=False)]
                 if len(with_field) == 1 and len({doc.metadata["action_side"] for doc, _ in rows}) == len(rows):
                     rows = with_field
             if len(rows) > 1:

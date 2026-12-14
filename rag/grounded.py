@@ -8,7 +8,9 @@ from langchain_core.documents import Document
 from langchain_core.messages import HumanMessage, SystemMessage
 
 import config
+from rag.claims import quote_in_evidence
 from rag.doc_images import IMAGE_KIND
+from rag.intent import KnowledgeIntent
 from rag.retriever import GroundedRetriever
 from rag.rows import RowAnswer, norm
 
@@ -16,21 +18,12 @@ from rag.rows import RowAnswer, norm
 NO_EVIDENCE = "暂无可引用资料。"
 BAD_OUTPUT = "本轮没有生成可核对的回答，请再试一次。"
 ASK_ALERT = "请贴告警里的规则名和错误原文。"
-_CASE_SCOPE = re.compile(r"这[个条项]|那[个条项]|刚才|上面|上一|又|它|bug|这个问题|step\s*[0-9]", re.I)
-_FIX = re.compile(r"怎么(?:修|改|解决|处理|配置|做|办)|怎样(?:修|改|解决|处理)|如何(?:修|改|解决|处理|配置)|修复方法|修法|修一下|修改步骤")
-_WHY = re.compile(r"为什么|为何|怎么会|触发条件|什么原因|哪里错")
-_DETAIL = re.compile(r"详细|展开|完整步骤|逐步")
 _RULE_TOKEN = re.compile(r"(?<![a-z0-9_])([a-z][a-z0-9_]{3,})(?![a-z0-9_])", re.I)
 _ALERT_TITLE = re.compile(r"^任务检查告警 \[(?:QuestMain|POIQuest|Wanted|DailyTask) \d+\]", re.M)
 _ALERT_RULE = re.compile(r"^(?:\*\*)?\d+\. ?【(?:错误配置|建议配置|检查异常)】(?:\*\*)?\s+\[?([A-Za-z][A-Za-z0-9_]+)\b", re.M)
 _RULE_DETAIL = re.compile(r"^[ \t]*(?:[-*] +)?规则详情[：:][ \t]*(.+?)\s*$", re.M)
 _RULE_FIX = re.compile(r"^[ \t]*(?:[-*] +)?修复方法[：:][ \t]*", re.M)
 _SECTION_HEADING = re.compile(r"^#{1,6}[ \t]+([^\r\n]+)", re.M)
-_RULE_QUESTION = re.compile(r"要求|规则|触发|检查什么|什么[情况条件]|限制|什么意思")
-_NAME_LIST = re.compile(r"(?:哪些|哪几(?:类|种|份|个)|什么)(日志|文件|工具)[呀呢吗？?。\s]*$")
-_GENERIC = re.compile(r"^(?:(?:接下来|那|请问|这个(?:\s*(?:bug|问题|报错))?|这条(?:告警)?|这种情况|它|刚才的?)\s*)*"
-                      r"(?:怎么(?:修|改|解决|处理|做|配置|办)|如何(?:修复|修|解决|处理|配置)|为什么(?:报错|失败)?|啥原因|什么原因|怎么办|是什么意思)"
-                      r"[呀呢吗啊？?！!。\s]*$", re.I)
 _UNSAFE_CLAIM = re.compile(r"https?://|\]\s*[([]|<\w|(?:改完|这样)(?:就|即|必|一定)?[能会可]?过|保证|必过|一定通过"
                            r"|(?:当前|这个|该)\s*Step.{0,12}(?:已|实际)|(?:原因|问题)就[在是]|来源\s*[:：]", re.I)
 _EVIDENCE_NOTE = re.compile(r"(?:^|(?<=[。！？])) *(?:其[余他](?:部分|内容)[，、,:： ]*)?"
@@ -154,7 +147,7 @@ def _validate(content: object, evidence: list[dict], limit: int, name_list: str 
         text = _EVIDENCE_NOTE.sub("", " ".join(text.split())).strip()
         quote = quote.strip()
         # Whitespace may vary in model JSON; all other characters must match one continuous quote.
-        if (not text or len(re.sub(r"[\W_]", "", quote)) < 8 or " ".join(quote.split()) not in " ".join(item["text"].split())
+        if (not text or not quote_in_evidence(quote, item["text"])
                 or _UNSAFE_CLAIM.search(text)
                 or any(not re.search(r"(?<![A-Za-z0-9_])" + re.escape(token) + r"(?![A-Za-z0-9_])", quote, re.I)
                        for token in _SPECIFIC.findall(text))):
@@ -201,35 +194,30 @@ def _whole_rule(key: str, docs: list[Document], mode: str) -> tuple[str, str] | 
 
 
 async def answer_grounded(question: str, history: list[dict], retriever: GroundedRetriever, *, quoted: str,
-                          get_llm, search_query: str = "") -> Answer:
+                          get_llm, intent: KnowledgeIntent, search_query: str = "") -> Answer:
     # References may identify a rule, side or ActionID; no previous reply becomes evidence.
     clues = [quoted] if quoted.strip() else []
     clues.extend(turn["content"] for turn in reversed(history[-6:]) if turn["role"] == "user")
-    if row := retriever.table.answer(question, clues):
-        return _table_result(row)
+    if intent.action is not None:
+        return _table_result(retriever.table.answer(intent.action))
     search_context = search_query.strip() if search_query.strip() != question.strip() else ""
-    scope = f"{question}\n{search_context}" if search_context else question
-    fix = bool(_FIX.search(scope))
-    why = bool(_WHY.search(scope))
-    mode = "fix" if fix else "why" if why else "fact"
-    alert_present = bool(_ALERT_TITLE.search(quoted) or _ALERT_TITLE.search(question))
-    generic = bool(_GENERIC.fullmatch(question.strip()))
-    case = mode != "fact" and (alert_present or generic or bool(_CASE_SCOPE.search(question)))
-    keys = _rule_keys(question, retriever.rules)
+    mode = intent.mode
+    case = intent.rule_scope == "incident"
+    keys = _rule_keys(question, retriever.rules) if intent.rule_scope else []
     reported = _reported_rules(question, retriever.rules) or _reported_rules(quoted, retriever.rules)
-    if not keys and (case or _CASE_SCOPE.search(question)):
+    if not keys and case:
         keys = reported
-        if not keys:
+        if not keys and not (_ALERT_TITLE.search(question) or _ALERT_TITLE.search(quoted)):
             # An explicit reply changes the referent. An older topic must not
             # fill in the rule missing from a newly quoted alert.
             for clue in ([quoted] if quoted.strip() else clues):
                 if keys := _rule_keys(clue, retriever.rules):
                     break
-    # Do not invent a rule from a task title or pick one arbitrarily from a multi-rule alert.
-    if (generic or alert_present and case) and not keys:
-        return Answer(ASK_ALERT, "clarify")
-    if generic and len(keys) > 1:
-        return Answer("这条引用涉及多条检查规则，你要处理哪一条？", "clarify")
+        # Do not invent a rule from a task title or pick one arbitrarily from a multi-rule alert.
+        if not keys:
+            return Answer(ASK_ALERT, "clarify")
+        if len(keys) > 1:
+            return Answer("这条引用涉及多条检查规则，你要处理哪一条？", "clarify")
     names = []
     docs = []
     for key in keys:
@@ -244,7 +232,7 @@ async def answer_grounded(question: str, history: list[dict], retriever: Grounde
     if not result.context:
         return result
     observed = [label for key, label in zip(keys, names) if key in reported]
-    if len(keys) == 1 and (mode != "fact" or _RULE_QUESTION.search(question)):
+    if len(keys) == 1 and intent.rule_scope:
         if rule := _whole_rule(keys[0], docs, mode):
             value, result.validation = rule
             lines = []
@@ -260,9 +248,8 @@ async def answer_grounded(question: str, history: list[dict], retriever: Grounde
             result.used.append({"claim": value, "quote": value, "title": item["title"],
                                 "url": item["url"], "chunk": item["chunk"]})
             return result
-    focus = _NAME_LIST.search(question)
-    name_list = focus[1] if focus and mode == "fact" else ""
-    limit = 4 if name_list or _DETAIL.search(scope) else {"fact": 2, "why": 2, "fix": 3}[mode]
+    name_list = intent.name_list
+    limit = 4 if name_list or intent.detailed else {"fact": 2, "why": 2, "fix": 3}[mode]
     response = await get_llm().ainvoke(_prompt(question, mode, result.context, "、".join(names), limit, case, name_list,
                                              search_context=search_context),
                                       response_format={"type": "json_object"})

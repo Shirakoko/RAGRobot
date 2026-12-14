@@ -211,7 +211,7 @@ def plan_write(snapshot: Snapshot, rule: str, task: str, owner: str) -> WritePla
 def plan_remove(snapshot: Snapshot, rule: str, task: str, owner: str) -> WritePlan | None:
     """Delete the row for a rule-specific record and repair its group's merge."""
     if rule == ALL_RULES:
-        raise Rejected("不能通过群指令去除全规则白名单。")
+        raise Rejected("不能通过机器人指令去除全规则白名单。")
     groups, entries, a_merges = _layout(snapshot)
     row = entries.get((rule, task))
     global_entry = (ALL_RULES, task) in entries

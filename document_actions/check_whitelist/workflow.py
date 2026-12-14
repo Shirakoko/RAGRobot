@@ -30,38 +30,26 @@ _ERROR = "未能完成白名单操作，请稍后重试或联系维护者。"
 
 @dataclass(frozen=True)
 class Settings:
-    chats: frozenset[str]
-    maintainers: frozenset[str]
     wiki_token: str
     sheet_id: str
     database: Path
     tasktool_script_dir: Path = DEFAULT_SCRIPT_DIR
 
     @classmethod
-    def from_env(cls, base_dir, allowed_chats):
+    def from_env(cls, base_dir):
         configured_url = os.getenv("CHECK_WHITELIST_WIKI_URL", "").strip()
         sheet_id = os.getenv("CHECK_WHITELIST_SHEET_ID", "").strip()
         if not configured_url and not sheet_id:
             return None
-        chats = frozenset(allowed_chats)
-        maintainers = _tokens("CHECK_WHITELIST_MAINTAINER_OPEN_IDS")
         url = urlsplit(configured_url)
         wiki = re.fullmatch(r"/wiki/([A-Za-z0-9_-]+)/?", url.path)
-        if not chats or any(not CHAT_ID.fullmatch(id) for id in chats):
-            raise ValueError("请配置有效的 ALLOWED_CHAT_IDS 飞书群 ID。")
-        if any(not OPEN_ID.fullmatch(id) for id in maintainers):
-            raise ValueError("CHECK_WHITELIST_MAINTAINER_OPEN_IDS 只接受本应用的 open_id。")
         host = url.hostname or ""
         if (url.scheme != "https" or not (host == "feishu.cn" or host.endswith(".feishu.cn"))
                 or url.username or url.password or not wiki or not re.fullmatch(r"[A-Za-z0-9_-]+", sheet_id)):
             raise ValueError("请配置固定的飞书白名单 Wiki 链接与工作表 ID。")
         script_dir = os.getenv("CHECK_WHITELIST_TASKTOOL_SCRIPT_DIR", "").strip()
-        return cls(chats, maintainers, wiki[1], sheet_id, database_path(base_dir),
+        return cls(wiki[1], sheet_id, database_path(base_dir),
                    Path(script_dir) if script_dir else DEFAULT_SCRIPT_DIR)
-
-
-def _tokens(env):
-    return frozenset(value.strip() for value in os.getenv(env, "").split(",") if value.strip())
 
 
 def database_path(base_dir):
@@ -93,7 +81,7 @@ class FeishuMessages:
         if (message.get("message_id") != message_id or message.get("chat_id") != chat or message.get("deleted")
                 or msg_type != "interactive" or sender.get("sender_type") != "app"
                 or sender.get("id_type") != "app_id" or sender.get("id") != self.app_id):
-            raise Rejected("只能对本应用在本群发送的原任务检查告警卡片操作。")
+            raise Rejected("只能对本应用在当前会话发送的原任务检查告警卡片操作。")
         content = (message.get("body") or {}).get("content")
         return parse_alert(content, chat, message.get("mentions") or (), TaskToolPolicy.read(self.tasktool_script_dir))
 
@@ -145,7 +133,7 @@ class Workflow:
         self._thread.join(timeout=10)
 
     def enqueue(self, message, sender, text):
-        if message.chat_id not in self.settings.chats or not MESSAGE_ID.fullmatch(message.message_id or ""):
+        if not CHAT_ID.fullmatch(message.chat_id or "") or not MESSAGE_ID.fullmatch(message.message_id or ""):
             return
         if getattr(sender, "sender_type", None) != "user":
             return
@@ -175,7 +163,7 @@ class Workflow:
         actor = getattr(getattr(event, "operator", None), "open_id", None)
         if (not isinstance(command_id, str) or not MESSAGE_ID.fullmatch(command_id)
                 or not isinstance(card_id, str) or not MESSAGE_ID.fullmatch(card_id)
-                or not isinstance(chat, str) or chat not in self.settings.chats
+                or not isinstance(chat, str) or not CHAT_ID.fullmatch(chat)
                 or not isinstance(actor, str) or not OPEN_ID.fullmatch(actor)):
             return cards.toast("无法确认此卡片或操作者身份。", "warning")
         form = getattr(action, "form_value", None)
@@ -199,7 +187,6 @@ class Workflow:
             return cards.toast("这张卡片已提交，请查看原告警下的结果。")
         return cards.toast({
             "invalid": "卡片无效或尚未就绪，请从原告警重新发起。",
-            "actor": "只有发起这次操作的人可以确认。",
             "expired": "卡片已过期，请回复原告警重新发起。",
             "rule": "所选规则不在这张卡片的范围内。",
         }[result], "warning")
@@ -228,7 +215,7 @@ class Workflow:
         reply_to = job["parent"] if selected else id
         rule = job["target_rule"] if job["plan"] else None
         try:
-            alert, rules = self._authorize(job, selected)
+            alert, rules = self._resolve_alert(job, selected)
             reply_to = job["parent"]
             if self.journal.held():
                 reply = self._batch_reply(action, alert.task, selected, results, problem=_PAUSED) if selected else _PAUSED
@@ -332,11 +319,11 @@ class Workflow:
             lines.append(problem)
         return "\n".join(lines)
 
-    def _authorize(self, job, selected):
+    def _resolve_alert(self, job, selected):
         command = COMMANDS.get(job["action"])
         if command is None:
             raise Rejected("无法识别白名单操作。")
-        if job["chat"] not in self.settings.chats or not OPEN_ID.fullmatch(job["actor"] or ""):
+        if not CHAT_ID.fullmatch(job["chat"] or "") or not OPEN_ID.fullmatch(job["actor"] or ""):
             raise Rejected("无法确认操作者身份，未改动白名单。")
         if not MESSAGE_ID.fullmatch(job["parent"] or ""):
             raise Rejected(f"请直接回复任务检查原告警「{command}」。")
@@ -347,8 +334,6 @@ class Workflow:
             raise Rejected("飞书未能读取原告警；请确认是直接回复原卡片，并让维护者检查机器人的消息读取权限。") from None
         if job["task"] is not None and (job["task"], job["owner"]) != (alert.task, alert.owner_open_id):
             raise Rejected("原告警的任务或负责人已变化，请重新发起白名单操作。")
-        if job["actor"] != alert.owner_open_id and job["actor"] not in self.settings.maintainers:
-            raise Rejected("只有原告警 @ 的负责人或指定维护者可以改动白名单。")
         if selected:
             if any(rule not in alert.rules for rule in selected):
                 raise Rejected("所选规则已不全在原告警中，请重新发起操作。")
@@ -403,8 +388,6 @@ class Workflow:
         raise Rejected(f"无法确认 {step.kind} 阶段结果，目标行 {step.row}；不会自动再执行该阶段。")
 
     def _send_reply(self, job):
-        if job["chat"] not in self.settings.chats:
-            return
         try:
             if job["outcome"] == "choose":
                 rules = self.journal.rules_to_offer(job["id"])

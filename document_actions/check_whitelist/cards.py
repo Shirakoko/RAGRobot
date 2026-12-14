@@ -23,7 +23,7 @@ def _card(title, elements):
 def choice_card(command_id, action, task, rules):
     verb = "去除" if action == REMOVE else "加入"
     return _card(f"{verb}任务白名单", [
-        {"tag": "markdown", "content": f"任务：`{task}`。只有发起人可以确认。"},
+        {"tag": "markdown", "content": f"任务：`{task}`。请核对规则后确认；卡片只能提交一次。"},
         {"tag": "form", "name": "check_whitelist_rule", "elements": [
             {"tag": "multi_select_static", "type": "default", "width": "fill", "name": RULE_FIELD, "required": True,
              "placeholder": _plain("选择规则（可多选）"), "behaviors": [{"type": "callback", "value": {"field": RULE_FIELD}}],

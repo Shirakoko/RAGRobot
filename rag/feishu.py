@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import lark_oapi as lark
 from langchain_core.documents import Document
-from lark_oapi.api.docx.v1 import GetDocumentBlockRequest, GetDocumentRequest, ListDocumentBlockRequest
+from lark_oapi.api.docx.v1 import GetDocumentRequest, ListDocumentBlockRequest
 from lark_oapi.api.drive.v1 import DownloadMediaRequest
 from lark_oapi.api.sheets.v3 import GetSpreadsheetRequest, QuerySpreadsheetSheetRequest
 from lark_oapi.api.wiki.v2 import GetNodeSpaceRequest
@@ -202,31 +202,6 @@ class FeishuDocs:
     def download_image(self, media_token: str) -> tuple[str, bytes]:
         request = DownloadMediaRequest.builder().file_token(media_token).build()
         return self._request("下载文档图片", self.client.drive.v1.media.download, request, decode=_media_bytes)
-
-    async def download_live_image(self, media_token: str) -> tuple[str, bytes]:
-        request = DownloadMediaRequest.builder().file_token(media_token).build()
-        response = await self.client.drive.v1.media.adownload(request)
-        return _media_bytes(response)
-
-    async def image_is_current(self, link: SourceLink, meta: dict) -> bool:
-        if not link.can_have_images or link.url != meta["url"]:
-            return False
-        document_id = link.token
-        if link.kind == "wiki":
-            request = GetNodeSpaceRequest.builder().token(link.token).build()
-            result = await self.client.wiki.v2.space.aget_node(request)
-            node = result.data.node if result.success() and result.data is not None else None
-            if node is None or node.obj_type != "docx":
-                return False
-            document_id = node.obj_token
-        if link.kind not in {"docx", "wiki"} or document_id != meta["document_id"]:
-            return False
-        request = (GetDocumentBlockRequest.builder().document_id(document_id).block_id(meta["block_id"])
-                   .document_revision_id(-1).build())
-        result = await self.client.docx.v1.document_block.aget(request)
-        block = result.data.block if result.success() and result.data is not None else None
-        return (block is not None and block.block_id == meta["block_id"] and block.block_type == 27
-                and block.image is not None and block.image.token == meta["media_token"])
 
     def _fetch_spreadsheet(self, resource: ResourceRef, link: SourceLink) -> list[Document]:
         token = resource.token

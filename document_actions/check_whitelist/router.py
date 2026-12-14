@@ -30,7 +30,7 @@ def _only_mentions_this_bot(keys, message, app_id, bot_open_id):
 
 
 def route_message(message, sender, text, *, workflow, client, app_id, bot_open_id=None):
-    """Return True for command-shaped messages, even when no write is allowed."""
+    """Consume command-shaped messages so no write command reaches RAG."""
     if not isinstance(text, str):
         return False
     keys, command = _leading_mentions(text)
@@ -44,8 +44,6 @@ def route_message(message, sender, text, *, workflow, client, app_id, bot_open_i
 
     if workflow is None:
         notice = "Bot 未配置可用的任务检查白名单表，请联系维护者检查配置并重启 Bot。"
-    elif message.chat_type != "group" or message.chat_id not in workflow.settings.chats:
-        notice = "当前群未启用任务检查白名单。请在已配置的群中直接回复原告警。"
     elif _MENTION.search(command) or not _only_mentions_this_bot(keys, message, app_id, bot_open_id):
         notice = "请直接回复原告警并发送白名单指令；如需 @，请只 @ 本机器人，并放在指令开头。"
     else:

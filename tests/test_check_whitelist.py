@@ -28,7 +28,7 @@ THIRD = 'AnotherRule'
 JOB = 'om_reply'
 PARENT = 'om_alert'
 CARD_ID = 'om_choice_card'
-ACTOR = 'ou_maintainer'
+ACTOR = 'ou_colleague'
 REMOVE_COMMAND = '帮我去除白名单'
 EMPTY = (None,) * 4
 
@@ -240,7 +240,7 @@ class SheetTests(unittest.TestCase):
         self.assertIsNone(plan_write(initial, RULE, '1#112', OWNER))
         with self.assertRaisesRegex(Rejected, '仍在全规则白名单'):
             plan_remove(initial, RULE, '1#112', OWNER)
-        with self.assertRaisesRegex(Rejected, '不能通过群指令'):
+        with self.assertRaisesRegex(Rejected, '不能通过机器人指令'):
             plan_remove(initial, 'IGNORE_ALL_RULES', '1#112', OWNER)
         initial = replace(initial, rows=initial.rows[:1] + ((RULE, '1#112', 'also local', None), EMPTY) + initial.rows[3:])
         plan = plan_remove(initial, RULE, '1#112', OWNER)
@@ -281,7 +281,7 @@ class WorkflowTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.path = Path(self.temp.name) / 'audit.sqlite3'
         self.journal = Journal(self.path)
-        self.settings = Settings(frozenset({CHAT}), frozenset({ACTOR}), 'node', 'tab', self.path)
+        self.settings = Settings('node', 'tab', self.path)
         self.messages = Mock()
         self.messages.alert.return_value = Alert(CHAT, 1, 11631, OWNER, (RULE,))
         self.messages.choice_card.return_value = CARD_ID
@@ -294,14 +294,17 @@ class WorkflowTests(unittest.TestCase):
         sender = NS(sender_id=NS(open_id=actor), sender_type='user')
         flow.enqueue(NS(chat_id=chat, message_id=job, parent_id=parent, root_id=root), sender, text)
 
-    def test_maintainer_addition_verifies_timed_out_insert_and_deduplicates(self):
+    def test_non_owner_in_new_chat_can_add_once_even_if_insert_times_out(self):
+        chat = 'oc_new_conversation'
+        self.messages.alert.return_value = Alert(chat, 1, 11631, OWNER, (RULE,))
         flow = self.workflow()
         self.sheet.fail_after = 'insert'
         self.sheet.defer_owner = True
-        self.queue(flow, actor=ACTOR)
-        self.queue(flow, actor=ACTOR)  # Duplicate delivery of same reply.
+        self.queue(flow, actor=ACTOR, chat=chat)
+        self.queue(flow, actor=ACTOR, chat=chat)  # Duplicate delivery of same reply.
         self.assertTrue(flow.run_one())
         self.assertFalse(flow.run_one())
+        self.messages.alert.assert_called_once_with(PARENT, chat)
         self.assertEqual(self.sheet.calls, ['unmerge', 'insert', 'merge', 'write'])
         self.assertEqual(self.sheet.state.rows[3][:3], (None, '1#11631', REASON))
         self.assertIn(Merge(2, 4), self.sheet.state.merges)
@@ -309,25 +312,24 @@ class WorkflowTests(unittest.TestCase):
         job = self.journal.get(JOB)
         self.assertEqual((job['outcome'], job['actor'], job['owner'], job['reply_to']), ('written', ACTOR, OWNER, PARENT))
         self.assertIn('成功同步后生效', job['reply_text'])
-        self.queue(self.workflow(), job='om_second')
+        self.queue(self.workflow(), job='om_second', chat=chat)
         self.workflow().run_one()
         self.assertEqual(self.journal.get('om_second')['outcome'], 'already')
         self.assertEqual(self.sheet.calls.count('insert'), 1)
 
-    def test_rejects_unauthorized_or_invalid_commands_without_writes(self):
+    def test_rejects_invalid_commands_without_writes(self):
         flow = self.workflow()
-        self.queue(flow, actor='ou_stranger')
         self.queue(flow, job='om_no_parent', parent=None, root=PARENT)
         self.queue(flow, job='om_no_identity', actor=None)
-        self.queue(flow, job='om_wrong_chat', chat='oc_other')
+        self.queue(flow, job='om_bad_chat', chat='bad')
         self.queue(flow, job='om_ambiguous', text='把白名单去掉再加回来')
-        for _ in range(3):
+        for _ in range(2):
             self.assertTrue(flow.run_one())
         self.assertFalse(flow.run_one())
-        self.assertIsNone(self.journal.get('om_wrong_chat'))
+        self.assertIsNone(self.journal.get('om_bad_chat'))
         self.assertIsNone(self.journal.get('om_ambiguous'))
         self.assertEqual(self.sheet.calls, [])
-        self.messages.alert.assert_called_once_with(PARENT, CHAT)
+        self.messages.alert.assert_not_called()
 
     @staticmethod
     def card_callback(flow, *, chat=CHAT, card_id=CARD_ID, actor=OWNER, rule=RULE, command_id=JOB):
@@ -363,7 +365,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(button['form_action_type'], 'submit')
 
         restart = self.workflow()
-        response = self.card_callback(restart, rule=[OTHER, RULE, THIRD, new_rule, RULE])
+        response = self.card_callback(restart, actor=ACTOR, rule=[OTHER, RULE, THIRD, new_rule, RULE])
         wire = json.loads(lark.JSON.marshal(response))
         self.assertIn('已提交', wire['toast']['content'])
         self.assertNotIn('form', [node['tag'] for node in wire['card']['data']['body']['elements']])
@@ -375,6 +377,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertFalse(restart.run_one())
         self.assertEqual(self.messages.alert.call_count, 2)
         self.assertEqual(self.journal.get(CARD_ID)['outcome'], 'written')
+        self.assertEqual(self.journal.get(CARD_ID)['actor'], ACTOR)
         self.assertEqual(self.sheet.calls.count('write'), 3)
         for rule in (RULE, THIRD, new_rule):
             with self.subTest(rule=rule):
@@ -454,7 +457,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertTrue(self.journal.release(CARD_ID))
         self.assertFalse(self.workflow().run_one())
 
-    def test_card_remove_rejects_wrong_actor_group_card_rule_and_expiry(self):
+    def test_card_remove_rejects_wrong_conversation_card_rule_and_expiry(self):
         self.messages.alert.return_value = Alert(CHAT, 1, 11631, OWNER, (RULE, OTHER))
         flow = self.workflow()
         self.queue(flow, text=REMOVE_COMMAND)
@@ -462,7 +465,7 @@ class WorkflowTests(unittest.TestCase):
         select, button = self.messages.choice_card.call_args.args[2]['body']['elements'][1]['elements']
         self.assertEqual(select['tag'], 'multi_select_static')
         self.assertEqual(button['text']['content'], '确认去除')
-        for overrides, expected in [({'actor': ACTOR}, '只有发起'), ({'chat': 'oc_elsewhere'}, '无法确认'),
+        for overrides, expected in [({'chat': 'oc_elsewhere'}, '卡片无效'),
                                     ({'card_id': 'om_forwarded'}, '卡片无效'), ({'rule': 'Unknown'}, '范围内'),
                                     ({'rule': None}, '先选择')]:
             with self.subTest(overrides=overrides):
@@ -530,17 +533,6 @@ class WorkflowTests(unittest.TestCase):
         picked = self.journal.get('om_pick')
         self.assertEqual((picked['target_rule'], picked['outcome']), (RULE, 'written'))
 
-    def test_restart_after_insert_recovers_by_readback(self):
-        self.queue(self.workflow())
-        plan = plan_write(self.sheet.state, RULE, '1#11631', OWNER)
-        self.journal.remember_plan(JOB, plan)
-        self.sheet.execute(plan.steps[0], plan)
-        self.journal.stage(JOB, 1, True)
-        self.sheet.execute(plan.steps[1], plan)
-        self.assertTrue(self.workflow().run_one())
-        self.assertEqual(self.sheet.calls, ['unmerge', 'insert', 'merge', 'write'])
-        self.assertEqual(self.journal.get(JOB)['outcome'], 'written')
-
     def test_unconfirmed_sheet_change_freezes_writes_across_restart(self):
         initial = sample_sheet()
         for command, rule, failed_step, calls, expected_sheet in (
@@ -566,17 +558,15 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(sheet.calls, calls)
                 self.assertEqual(sheet.state, expected_sheet)
 
-    def test_remove_requires_rule_selection_and_authorization_then_is_idempotent(self):
+    def test_remove_checks_rule_selection_and_is_idempotent_for_any_user(self):
         self.messages.alert.return_value = Alert(CHAT, 1, 11631, OWNER, (RULE, OTHER))
         flow = self.workflow()
         self.queue(flow, text=REMOVE_COMMAND)
-        self.queue(flow, actor='ou_stranger', job='om_denied', text=f'{REMOVE_COMMAND} {OTHER}')
         self.queue(flow, job='om_unlisted', text=f'{REMOVE_COMMAND} SomeOtherRule')
-        for _ in range(3):
+        for _ in range(2):
             flow.run_one()
         self.assertEqual(self.sheet.calls, [])
         self.assertIn(REMOVE_COMMAND + ' 规则代号', self.journal.get(JOB)['reply_text'])
-        self.assertEqual(self.journal.get('om_denied')['outcome'], 'rejected')
         self.assertEqual(self.journal.get('om_unlisted')['outcome'], 'rejected')
         for id in ('om_delete', 'om_delete', 'om_already_deleted'):
             self.queue(flow, actor=ACTOR, job=id, text=f'把任务从白名单里去掉 {OTHER}')

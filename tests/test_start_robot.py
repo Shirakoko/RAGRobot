@@ -46,28 +46,28 @@ class StartRobotTests(unittest.TestCase):
                 start.start_locked("ubuntu", True)
         run.assert_not_called()
 
-    def test_manual_instance_without_consent_is_left_running(self):
-        with (
-            patch.object(start, "service_state", return_value=state()),
-            patch.object(start, "manual_bots", return_value=[Path("123")]),
-            patch.object(start, "stop_manual") as stop,
-            patch.object(start.subprocess, "run") as run,
-        ):
-            with self.assertRaisesRegex(start.TakeoverRequired, "停止旧实例并接管"):
-                start.start_locked("ubuntu", False)
-        stop.assert_not_called()
-        run.assert_not_called()
-
-    def test_permission_denial_does_not_stop_manual_robot(self):
-        with (
-            patch.object(start, "service_state", return_value=state()),
-            patch.object(start, "manual_bots", return_value=[Path("123")]),
-            patch.object(start, "stop_manual") as stop,
-            patch.object(start.subprocess, "run", side_effect=subprocess.CalledProcessError(1, ["sudo"])),
-        ):
-            with self.assertRaises(subprocess.CalledProcessError):
-                start.start_locked("ubuntu", True)
-        stop.assert_not_called()
+    def test_manual_instance_is_preserved_without_consent_or_permission(self):
+        for take_over in (False, True):
+            with (
+                self.subTest(take_over=take_over),
+                patch.object(start, "service_state", return_value=state()),
+                patch.object(start, "manual_bots", return_value=[Path("123")]),
+                patch.object(start, "stop_manual") as stop,
+                patch.object(start.subprocess, "run") as run,
+            ):
+                if take_over:
+                    run.side_effect = subprocess.CalledProcessError(1, ["sudo"])
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        start.start_locked("ubuntu", take_over)
+                    run.assert_called_once_with(
+                        ["sudo", "-n", "-l", start.SYSTEMCTL, "start", start.SERVICE],
+                        stdout=subprocess.DEVNULL, check=True,
+                    )
+                else:
+                    with self.assertRaisesRegex(start.TakeoverRequired, "停止旧实例并接管"):
+                        start.start_locked("ubuntu", take_over)
+                    run.assert_not_called()
+                stop.assert_not_called()
 
     def test_refuses_second_instance_if_manual_robot_is_respawned(self):
         manual = [Path("123")]

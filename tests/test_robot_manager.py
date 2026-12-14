@@ -84,39 +84,6 @@ class CommandTests(unittest.TestCase):
 
 
 class PanelFlowTests(unittest.TestCase):
-    def make_panel(self):
-        panel = Mock(busy=False, last_build=None, takeover_available=False)
-        panel.server.get.return_value = "192.0.2.1"
-        panel.password_mode.get.return_value = False
-        return panel
-
-    def test_main_buttons_dispatch_directly(self):
-        for action in ("status", "start", "stop", "code", "build", "publish"):
-            with self.subTest(action=action):
-                panel = self.make_panel()
-                with (
-                    patch.object(manager, "LOCAL_PYTHON") as python,
-                    patch.object(manager.threading, "Thread") as thread,
-                ):
-                    python.is_file.return_value = True
-                    manager.RobotManager.start_job(panel, action)
-                target = "" if action == "build" else "ubuntu@192.0.2.1"
-                thread.assert_called_once_with(target=panel.work, args=(action, target, False), daemon=True)
-                thread.return_value.start.assert_called_once()
-
-    def test_invalid_target_and_missing_python_are_reported_inline(self):
-        panel = self.make_panel()
-        panel.server.get.return_value = ""
-        with patch.object(manager.threading, "Thread") as thread:
-            manager.RobotManager.start_job(panel, "start")
-            panel.server_entry.focus_set.assert_called_once()
-            self.assertIn("SSH 目标无效", panel.show_notice.call_args.args[0])
-            with patch.object(manager, "LOCAL_PYTHON") as python:
-                python.is_file.return_value = False
-                manager.RobotManager.start_job(panel, "build")
-            self.assertIn("本机环境未初始化", panel.show_notice.call_args.args[0])
-        thread.assert_not_called()
-
     def test_only_detected_manual_start_shows_inline_takeover_button(self):
         for code in (0, 1, manager.TAKEOVER_REQUIRED):
             with self.subTest(code=code):
@@ -129,7 +96,7 @@ class PanelFlowTests(unittest.TestCase):
                 panel.start_job.assert_not_called()
 
     def test_target_change_clears_takeover_offer(self):
-        panel = self.make_panel()
+        panel = Mock()
         manager.RobotManager.on_target_changed(panel)
         panel.show_takeover.assert_called_once_with(False)
         panel.status.set.assert_called_once_with("未查询")

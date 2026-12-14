@@ -6,9 +6,10 @@ from urllib.parse import urlsplit
 from langchain_openai import ChatOpenAI
 
 import config
-from rag.doc_images import IMAGE_KIND, answer_from_images, asks_about_image
-from rag.feishu import FeishuDocs, image_source_link
+from rag.doc_images import IMAGE_KIND, answer_from_images
+from rag.feishu import image_source_link
 from rag.grounded import answer_grounded
+from rag.intent import KnowledgeIntent
 from rag.retriever import GroundedRetriever
 
 
@@ -36,39 +37,25 @@ def with_sources(reply: str, sources: dict[str, str]) -> str:
 
 
 async def _image_answer(question: str, query: str, retriever: GroundedRetriever) -> str | None:
-    api = None
-
     def source(doc):
         if doc.metadata.get("kind") == IMAGE_KIND and isinstance(url := doc.metadata.get("url"), str):
             return image_source_link(config.FEISHU_SOURCES_FILE, url)
         return None
 
-    async def current(doc):
-        nonlocal api
-        if not (link := source(doc)):
-            return False
-        if api is None:
-            api = FeishuDocs.connect(config.APP_ID, config.APP_SECRET)
-        return await api.image_is_current(link, doc.metadata)
-
-    async def download(doc):
-        return await api.download_live_image(doc.metadata["media_token"])
-
-    answer = await answer_from_images(question, query, retriever.images, listed=source, current=current,
-                                      download=download, get_llm=get_llm)
+    answer = await answer_from_images(question, query, retriever.images, listed=source,
+                                      assets=retriever.image_assets)
     return with_sources(*answer) if answer else None
 
 
-async def rag_answer(user_message: str, history: list[dict], retriever: GroundedRetriever, *, quoted: str = "",
+async def rag_answer(user_message: str, history: list[dict], retriever: GroundedRetriever, *, intent: KnowledgeIntent,
+                     quoted: str = "",
                      document_images: bool = False, search_query: str = "") -> str:
-    images_enabled = document_images and retriever.images is not None
-    picture_question = f"{user_message}\n检索主题：{search_query}" if search_query else user_message
-    explicit = images_enabled and asks_about_image(picture_question)
-    if explicit and (reply := await _image_answer(picture_question, picture_question, retriever)):
-        return reply
+    images_enabled = document_images and retriever.images is not None and retriever.image_assets is not None
     result = await answer_grounded(user_message, history, retriever, quoted=quoted, get_llm=get_llm,
-                                   search_query=search_query)
-    if images_enabled and not explicit and result.route == "document" and not result.used:
-        if reply := await _image_answer(picture_question, result.query or user_message, retriever):
+                                   intent=intent, search_query=search_query)
+    # prefer_images only marks the question; a cited document answer stays in front of the originals.
+    if images_enabled and intent.action is None and result.route == "document" and not result.used:
+        query = user_message if intent.prefer_images else (result.query or search_query or user_message)
+        if reply := await _image_answer(user_message, query, retriever):
             return reply
     return with_sources(result.body, result.sources)

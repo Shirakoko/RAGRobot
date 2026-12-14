@@ -27,18 +27,3 @@ class SingleTurnTextTests(unittest.TestCase):
         self.assertIn(questions[0], first_reply)
         self.assertIn("回复这条消息补充范围", first_reply)
         send.assert_called_with("same-chat", outputs[-1]["answer"])
-
-
-class SingleTurnKnowledgeTests(unittest.IsolatedAsyncioTestCase):
-    async def test_quoted_alert_is_passed_to_knowledge_without_history(self):
-        quoted = "任务检查告警 [QuestMain 123]\n1. 【错误配置】 ServerActionLink P2"
-        retriever = NS()
-        model = NS(ainvoke=AsyncMock(return_value=NS(content='{"route":"knowledge"}')))
-        with patch.object(dialogue, "rag_answer", new_callable=AsyncMock, return_value="先检查 Step。") as rag, \
-                patch.object(dialogue, "get_llm", return_value=model):
-            result = await dialogue.reply_to_text("这个告警怎么修？", retriever, quoted=quoted)
-
-        self.assertEqual(result, dialogue.TextReply("先检查 Step。", "knowledge"))
-        rag.assert_awaited_once_with("这个告警怎么修？", [], retriever, quoted=quoted,
-                                     document_images=True, search_query="")
-        model.ainvoke.assert_awaited_once()

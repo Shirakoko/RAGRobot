@@ -45,19 +45,24 @@ def run(force: bool) -> int:
         api = FeishuDocs.connect(config.APP_ID, config.APP_SECRET) if links else None
         store = SnapshotStore(config.FEISHU_INDEX_DIR)
         indexer = None
-        if any(link.can_have_images for link in links):
-            print("普通文档图片会自动入库，首次识别可能需要较长时间。", flush=True)
-            indexer = ImageIndexer({} if force else read_image_cache(store),
-                                   lambda url: image_source_link(config.FEISHU_SOURCES_FILE, url))
-            api.image_indexer = indexer
-        documents, failed = sync_documents(links, api)
-        digest = sources_digest(links)
-        if sources_digest(load_sources(config.FEISHU_SOURCES_FILE)) != digest:
-            raise ValueError("同步期间链接清单发生变化，请重新运行构建脚本。")
-        snapshot, stats = build_snapshot(
-            store, documents, digest, config.EMBEDDING_MODEL,
-            lambda texts: get_embeddings().embed_documents(texts), force=force,
-        )
+        with store.stage_images() as staged_images:
+            if any(link.can_have_images for link in links):
+                print("普通文档图片会自动入库，首次识别可能需要较长时间。", flush=True)
+                previous = None if force else store.active()
+                indexer = ImageIndexer(
+                    read_image_cache(store, previous) if previous else {},
+                    lambda url: image_source_link(config.FEISHU_SOURCES_FILE, url),
+                    staging=staged_images,
+                )
+                api.image_indexer = indexer
+            documents, failed = sync_documents(links, api)
+            digest = sources_digest(links)
+            if sources_digest(load_sources(config.FEISHU_SOURCES_FILE)) != digest:
+                raise ValueError("同步期间链接清单发生变化，请重新运行构建脚本。")
+            snapshot, stats = build_snapshot(
+                store, documents, digest, config.EMBEDDING_MODEL,
+                lambda texts: get_embeddings().embed_documents(texts), force=force, staged_images=staged_images,
+            )
     except (FeishuError, ValueError, OSError, EmbeddingLoadError) as exc:
         print(f"[构建失败] 未发布新索引。{exc}", file=sys.stderr)
         return 1

@@ -10,7 +10,8 @@ import httpx
 
 import bot
 import config
-from rag import vision
+from rag import dialogue, vision
+from rag.intent import KnowledgeIntent
 from utils import feishu_images as media
 
 
@@ -84,7 +85,6 @@ class ImageDownloadTests(unittest.TestCase):
 class BotImageTests(unittest.TestCase):
     def setUp(self):
         for target, name, value in [
-            (config, "ALLOWED_CHAT_IDS", {"write-only-group"}),
             (bot, "_processed_ids", set()),
             (bot, "_sent_messages", OrderedDict()),
             (bot, "_recent_turns", {}),
@@ -107,6 +107,7 @@ class BotImageTests(unittest.TestCase):
 
     def test_app_media_and_unsupported_messages_do_not_fetch_or_send(self):
         for data in [
+            event("text", {"text": "问题"}, sender_type="app"),
             event("image", {"image_key": "one"}, sender_type="app"),
             event("file", {"file_key": "one"}),
         ]:
@@ -132,13 +133,6 @@ class BotImageTests(unittest.TestCase):
         )
         workflow.enqueue.assert_not_called()
         self.text.assert_not_called()
-
-    def test_standalone_image_in_group_and_private_needs_no_mention_or_chat_id_configuration(self):
-        for chat, chat_type in (("regular", "group"), ("direct", "p2p")):
-            with self.subTest(chat_type=chat_type):
-                msg_id = f"om_{chat}"
-                self.receive(event("image", {"image_key": "one"}, chat=chat, chat_type=chat_type, msg_id=msg_id))
-                self.handle.assert_called_with(chat, "", ((msg_id, "one"),), self.retriever, quoted="")
 
     def test_text_and_rich_replies_only_use_direct_parent_images(self):
         question = "请翻译图中的文字。"
@@ -170,18 +164,11 @@ class BotImageTests(unittest.TestCase):
         self.assertEqual(self.send.call_count, 2)
         self.assertIn("读不到", self.send.call_args.args[1])
 
-    def test_text_reply_does_not_turn_into_media_request(self):
+    def test_reply_to_text_stays_on_text_route(self):
         self.reply_target("om_parent", "text", {"text": "上一条内容"})
         self.receive(event("text", {"text": "新问题"}, parent="om_parent"))
+        self.client.im.v1.message.get.assert_called_once()
         self.text.assert_called_once_with("regular", "新问题", self.retriever, quoted="上一条内容")
-        self.client.im.v1.message.get.assert_called_once()
-        self.handle.assert_not_called()
-
-    def test_former_reset_command_is_an_ordinary_text_reply(self):
-        self.reply_target("om_parent", "text", {"text": "上一条内容"})
-        self.receive(event("text", {"text": "/reset"}, msg_id="om_reset", parent="om_parent"))
-        self.client.im.v1.message.get.assert_called_once()
-        self.text.assert_called_once_with("regular", "/reset", self.retriever, quoted="上一条内容")
         self.handle.assert_not_called()
 
     def test_plain_text_can_still_use_a_cached_quote_if_metadata_is_unavailable(self):
@@ -220,20 +207,19 @@ class VisionAnswerTests(unittest.IsolatedAsyncioTestCase):
     def output(self, **data):
         self.llm.ainvoke.return_value = NS(content=json.dumps(data, ensure_ascii=False))
 
-    async def test_internal_question_cannot_bypass_rag_with_a_visual_answer(self):
-        self.output(route="visual", answer="肯定符合", search_question="按钮命名有哪些要求？", observations="按钮写着继续")
-        self.rag.return_value = "必须有明确动词。\n\n来源：规范"
-        result = await vision.answer_images("符合公司规范吗？", [("image/png", PNG)],
-                                           self.retriever, quoted="页面背景")
-        self.assertEqual(result, self.rag.return_value)
-        self.rag.assert_awaited_once_with("按钮命名有哪些要求？", [], self.retriever,
-                                         quoted="页面背景\n\n图片线索（仅供检索）：\n按钮写着继续")
-
-    async def test_knowledge_route_preserves_no_evidence_outcome(self):
-        self.output(route="knowledge", answer="编造的步骤", search_question="怎样处理 E100？")
+    async def test_internal_image_question_uses_grounded_answer(self):
+        question, search = "符合公司规范吗？", "按钮命名有哪些要求？"
+        self.output(visible_text="按钮写着继续", description="肯定符合")
         self.rag.return_value = "暂无可引用资料。"
-        result = await vision.answer_images("这要怎么修？", [("image/png", PNG)], self.retriever)
-        self.assertEqual(result, "暂无可引用资料。")
+        decision = dialogue.TextDecision("knowledge", search_query=search, knowledge=KnowledgeIntent())
+        with patch.object(vision, "classify_text", new_callable=AsyncMock, return_value=decision):
+            result = await vision.answer_images(question, [("image/png", PNG)], self.retriever, quoted="页面背景")
+        self.assertEqual(result, self.rag.return_value)
+        self.assertNotIn("肯定符合", result)
+        self.rag.assert_awaited_once_with(
+            question, [], self.retriever, quoted="页面背景\n\n图片线索（仅供检索）：\n按钮写着继续",
+            search_query=search, intent=KnowledgeIntent(), document_images=True,
+        )
 
     async def test_empty_question_prompts_for_description_and_bad_output_is_safe(self):
         self.llm.ainvoke.return_value = NS(content="[not valid JSON]")
@@ -247,6 +233,7 @@ class VisionAnswerTests(unittest.IsolatedAsyncioTestCase):
 class DeepSeekWireTests(unittest.IsolatedAsyncioTestCase):
     async def test_comparison_sends_images_in_order_and_answers_without_rag(self):
         images = [("image/png", PNG), ("image/jpeg", JPEG)]
+        diagnostics = NS(answer=AsyncMock())
 
         def respond(request):
             self.assertEqual(request.url.path, "/chat/completions")
@@ -255,6 +242,8 @@ class DeepSeekWireTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(payload["thinking"], {"type": "disabled"})
             self.assertEqual(payload["response_format"], {"type": "json_object"})
             prompt, *parts = payload["messages"][-1]["content"]
+            self.assertIn("visible_text", payload["messages"][0]["content"])
+            self.assertNotIn("diagnostic_text", payload["messages"][0]["content"])
             self.assertEqual(json.loads(prompt["text"])["question"], "对比两张图")
             self.assertEqual(parts, [
                 {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{base64.b64encode(data).decode()}"}}
@@ -263,7 +252,7 @@ class DeepSeekWireTests(unittest.IsolatedAsyncioTestCase):
             return httpx.Response(200, json={
                 "id": "test", "object": "chat.completion", "created": 0, "model": "deepseek-flash",
                 "choices": [{"index": 0, "finish_reason": "stop", "message": {
-                    "role": "assistant", "content": '{"route":"visual","answer":"第一张是示意图，第二张是照片。"}',
+                    "role": "assistant", "content": '{"visible_text":"","description":"第一张是示意图，第二张是照片。"}',
                 }}],
             })
 
@@ -272,11 +261,14 @@ class DeepSeekWireTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(config, "DEEPSEEK_API_KEY", "test-key"), \
                     patch.object(config, "DEEPSEEK_BASE_URL", "https://api.deepseek.com"), \
                     patch.object(vision, "rag_answer", new_callable=AsyncMock) as rag, \
+                    patch.object(vision, "classify_text", new_callable=AsyncMock,
+                                 return_value=dialogue.TextDecision("general")), \
                     patch.object(vision, "ChatOpenAI",
                                  side_effect=lambda **kwargs: real_client(http_async_client=transport, **kwargs)):
-                result = await vision.answer_images("对比两张图", images, object())
+                result = await vision.answer_images("对比两张图", images, object(), diagnostics=diagnostics)
         self.assertEqual(result, "第一张是示意图，第二张是照片。")
         rag.assert_not_awaited()
+        diagnostics.answer.assert_not_awaited()
 
 
 if __name__ == "__main__":

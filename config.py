@@ -28,13 +28,6 @@ USE_HYBRID = os.getenv("USE_HYBRID", "false").lower() == "true"
 # 机器人
 BOT_PERSONA = os.getenv("BOT_PERSONA", "")
 
-# 仅供任务检查白名单写表功能使用，普通问答不检查群 ID。
-ALLOWED_CHAT_IDS: set[str] = set(
-    s.strip()
-    for s in os.getenv("ALLOWED_CHAT_IDS", "").split(",")
-    if s.strip()
-)
-
 # 路径
 BASE_DIR = Path(__file__).parent
 FEISHU_SOURCES_FILE = BASE_DIR / "feishu_sources.json"

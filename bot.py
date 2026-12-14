@@ -16,6 +16,8 @@ from lark_oapi.api.im.v1 import CreateMessageRequest, CreateMessageRequestBody, 
 
 import config
 from document_actions import check_whitelist
+from rag.diagnostic_index import DEFAULT_PATH as DIAGNOSTIC_INDEX_PATH
+from rag.diagnostics import Diagnostics
 from rag.dialogue import TextReply, reply_to_text
 from rag.embedder import EmbeddingLoadError
 from rag.feishu import load_sources, sources_digest
@@ -175,13 +177,14 @@ def _send_message_sync(chat_id: str, text: str) -> None:
     _remember_sent(chat_id, message_id, text)
 
 
-def _handle_text_message(chat_id: str, user_text: str, retriever, *, quoted: str = "") -> None:
+def _handle_text_message(chat_id: str, user_text: str, retriever, *, quoted: str = "",
+                         diagnostics: Diagnostics | None = None) -> None:
     """在现有同步回调中处理单轮文字问答。"""
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(
                 asyncio.run,
-                reply_to_text(user_text, retriever, quoted=quoted),
+                reply_to_text(user_text, retriever, quoted=quoted, diagnostics=diagnostics),
             )
             reply = future.result()
     except Exception as e:
@@ -193,7 +196,7 @@ def _handle_text_message(chat_id: str, user_text: str, retriever, *, quoted: str
 
 
 def _handle_image_message(chat_id: str, user_text: str, refs: tuple[tuple[str, str], ...],
-                          retriever, *, quoted: str) -> None:
+                          retriever, *, quoted: str, diagnostics: Diagnostics | None = None) -> None:
     if not _image_slots.acquire(blocking=False):
         _send_message_sync(chat_id, "现在有几张图片正在处理中，请稍后再发。")
         return
@@ -202,7 +205,7 @@ def _handle_image_message(chat_id: str, user_text: str, refs: tuple[tuple[str, s
         try:
             try:
                 images = download_images(_client, refs)
-                reply = asyncio.run(answer_images(user_text, images, retriever, quoted=quoted))
+                reply = asyncio.run(answer_images(user_text, images, retriever, quoted=quoted, diagnostics=diagnostics))
             except ImageInputError as exc:
                 reply = str(exc)
             except Exception as exc:
@@ -231,7 +234,8 @@ def _message_payload(content: str | None) -> dict:
 
 # ── 事件处理器 ──────────────────────────────────────────────
 
-def do_p2_im_message_receive_v1(data: lark.im.v1.P2ImMessageReceiveV1, retriever, whitelist=None, bot_open_id=None) -> None:
+def do_p2_im_message_receive_v1(data: lark.im.v1.P2ImMessageReceiveV1, retriever, whitelist=None, bot_open_id=None,
+                               *, diagnostics: Diagnostics | None = None) -> None:
     try:
         message = data.event.message
         chat_id = message.chat_id
@@ -261,6 +265,8 @@ def do_p2_im_message_receive_v1(data: lark.im.v1.P2ImMessageReceiveV1, retriever
             bot_open_id=bot_open_id,
         ):
             return
+
+        diagnostic_args = {"diagnostics": diagnostics} if diagnostics is not None else {}
 
         user_text = check_whitelist.without_credentials(_MENTION_PLACEHOLDER.sub("", raw_text)).strip()
         direct_parent = getattr(message, "parent_id", None)
@@ -304,7 +310,7 @@ def do_p2_im_message_receive_v1(data: lark.im.v1.P2ImMessageReceiveV1, retriever
                     parent_text = _trim_quote(_sent_messages.get((chat_id, direct_parent), ""))
         if refs:
             # Retain picture order, including repeats, for "first vs. second" questions.
-            _handle_image_message(chat_id, user_text, tuple(refs), retriever, quoted=parent_text or "")
+            _handle_image_message(chat_id, user_text, tuple(refs), retriever, quoted=parent_text or "", **diagnostic_args)
             return
         if kind != "text" or not user_text:
             return
@@ -328,7 +334,7 @@ def do_p2_im_message_receive_v1(data: lark.im.v1.P2ImMessageReceiveV1, retriever
             lark.logger.info(f"短时间重复消息已忽略: {msg_id}")
             return
         _remember_sent(chat_id, msg_id, user_text)
-        _handle_text_message(chat_id, user_text, retriever, quoted=quoted)
+        _handle_text_message(chat_id, user_text, retriever, quoted=quoted, **diagnostic_args)
 
     except Exception as e:
         lark.logger.error(f"处理消息异常: {type(e).__name__}")
@@ -342,10 +348,11 @@ def main() -> int:
         return 1
     try:
         links = load_sources(config.FEISHU_SOURCES_FILE)
-        snapshot, collection = SnapshotStore(config.FEISHU_INDEX_DIR).open_active(
+        store = SnapshotStore(config.FEISHU_INDEX_DIR)
+        snapshot, collection = store.open_active(
             sources_digest(links), config.EMBEDDING_MODEL,
         )
-        retriever = build_retriever(collection, snapshot.count)
+        retriever = build_retriever(collection, snapshot.count, image_assets=store.images(snapshot))
     except Exception as exc:
         detail = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
         print(f"[启动失败] 无法读取飞书知识库：{detail}", file=sys.stderr)
@@ -361,9 +368,13 @@ def main() -> int:
     print("问答     : 飞书投递的群聊和私聊消息")
     print(f"飞书知识库: {len(snapshot.sources)} 个来源，{snapshot.count} 个分块")
 
+    diagnostics = Diagnostics.open(DIAGNOSTIC_INDEX_PATH)
+    if diagnostics.index is not None:
+        print(f"任务编辑器诊断: 提交 {diagnostics.index.revision[:12]}")
+
     whitelist = None
     try:
-        settings = check_whitelist.Settings.from_env(config.BASE_DIR, config.ALLOWED_CHAT_IDS)
+        settings = check_whitelist.Settings.from_env(config.BASE_DIR)
         if settings is not None:
             whitelist = check_whitelist.Workflow.connect(settings, config.APP_ID, config.APP_SECRET)
     except Exception as exc:
@@ -376,14 +387,16 @@ def main() -> int:
             bot_open_id = whitelist.messages.bot_open_id()
         except Exception as exc:
             lark.logger.warning(f"未能获取机器人身份，白名单指令可不带 @ 使用: {type(exc).__name__}")
-        print(f"任务检查白名单: 已启用（{len(settings.chats)} 个群）")
+        print("任务检查白名单: 已启用（不区分会话或操作者）")
     else:
         print("任务检查白名单: 未启用")
 
     # 注册事件处理器
     event_handler = (
         lark.EventDispatcherHandler.builder("", "")
-        .register_p2_im_message_receive_v1(lambda data: do_p2_im_message_receive_v1(data, retriever, whitelist, bot_open_id))
+        .register_p2_im_message_receive_v1(
+            lambda data: do_p2_im_message_receive_v1(data, retriever, whitelist, bot_open_id, diagnostics=diagnostics)
+        )
         .register_p2_card_action_trigger(lambda data: check_whitelist.handle_card_action(data, whitelist))
         .build()
     )

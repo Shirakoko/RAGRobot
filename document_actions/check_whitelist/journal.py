@@ -116,13 +116,11 @@ class Journal:
         # Callback deadline is 3s. Keep this transaction local and short.
         with self.connect(timeout=0.75) as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT c.chat, c.parent, c.actor, c.action, c.task, c.owner, s.rules, s.card_id, s.expires_at "
+            row = db.execute("SELECT c.chat, c.parent, c.action, c.task, c.owner, s.rules, s.card_id, s.expires_at "
                              "FROM commands c JOIN rule_choices s ON c.id = s.command_id WHERE c.id = ? AND c.outcome = 'choose'",
                              (id,)).fetchone()
             if row is None or row["card_id"] != card_id or row["chat"] != chat:
                 return "invalid", None
-            if row["actor"] != actor:
-                return "actor", None
             if row["expires_at"] <= int(time.time()):
                 return "expired", None
             offered = json.loads(row["rules"])

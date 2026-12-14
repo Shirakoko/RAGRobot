@@ -4,8 +4,10 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import tempfile
 import warnings
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Iterator
@@ -14,11 +16,13 @@ from uuid import uuid4
 import chromadb
 from langchain_core.documents import Document
 
-from rag.doc_images import IMAGE_KIND, DocxDocument
+from rag.doc_images import IMAGE_KIND, CachedImage, DocxDocument
+from rag.image_assets import IMAGE_ASSET, ImageAssets
 from rag.rows import SheetDocument, row_documents
 from rag.splitter import split_document
 
 COLLECTION = re.compile(r"knowledge_feishu_[a-f0-9]{32}")
+IMAGE_SUFFIX = ".images"
 BATCH_SIZE = 128
 
 
@@ -84,6 +88,22 @@ class SnapshotStore:
     def open(self, snapshot: Snapshot):
         return self.client.get_collection(snapshot.collection, embedding_function=None)
 
+    def images(self, snapshot: Snapshot) -> ImageAssets:
+        return self._images(snapshot.collection)
+
+    def _images(self, collection: str) -> ImageAssets:
+        if not COLLECTION.fullmatch(collection):
+            raise ValueError("无效的知识库快照名称")
+        return ImageAssets(self.directory / f"{collection}{IMAGE_SUFFIX}")
+
+    @contextmanager
+    def stage_images(self) -> Iterator[ImageAssets]:
+        self.directory.mkdir(parents=True, exist_ok=True)
+        # Keep in-progress originals outside the index directory packaged for deployment.
+        with tempfile.TemporaryDirectory(dir=self.directory.parent, prefix=f".{self.directory.name}-images-",
+                                         ignore_cleanup_errors=True) as directory:
+            yield ImageAssets(Path(directory))
+
     def publish(self, snapshot: Snapshot) -> None:
         fd, name = tempfile.mkstemp(dir=self.directory, suffix=".tmp", prefix="active-")
         temp = Path(name)
@@ -102,6 +122,14 @@ class SnapshotStore:
         except Exception as exc:
             warnings.warn(f"无法清理未使用的索引 {collection} ({type(exc).__name__})", stacklevel=2)
 
+    def _drop_images(self, collection: str) -> None:
+        path = self._images(collection).directory
+        try:
+            if path.is_dir() and not path.is_symlink() and path.resolve() == self.directory.resolve() / path.name:
+                shutil.rmtree(path)
+        except OSError as exc:
+            warnings.warn(f"无法清理未使用的原图 {collection} ({type(exc).__name__})", stacklevel=2)
+
     def prune(self, active: str) -> None:
         try:
             for item in self.client.list_collections():
@@ -110,6 +138,14 @@ class SnapshotStore:
                     self.drop(name)
         except Exception as exc:
             warnings.warn(f"无法列出待清理的索引 ({type(exc).__name__})", stacklevel=2)
+        try:
+            for path in self.directory.iterdir():
+                if path.name.endswith(IMAGE_SUFFIX):
+                    name = path.name.removesuffix(IMAGE_SUFFIX)
+                    if name != active and COLLECTION.fullmatch(name):
+                        self._drop_images(name)
+        except OSError as exc:
+            warnings.warn(f"无法列出待清理的原图 ({type(exc).__name__})", stacklevel=2)
 
 
 def _records(collection, *, include: list[str], where: dict | None = None) -> Iterator[dict]:
@@ -130,13 +166,26 @@ def read_chunks(collection, *, where: dict | None = None) -> list[Document]:
     ]
 
 
-def read_image_cache(store: SnapshotStore) -> dict[str, str]:
-    snapshot = store.active()
-    if snapshot is None:
-        return {}
-    return {chunk.metadata["image_cache_key"]: chunk.page_content
+def read_image_cache(store: SnapshotStore, snapshot: Snapshot) -> dict[str, CachedImage]:
+    return {chunk.metadata["image_cache_key"]: CachedImage(chunk.page_content, chunk.metadata[IMAGE_ASSET])
             for chunk in read_chunks(store.open(snapshot), where={"kind": IMAGE_KIND})
-            if chunk.metadata.get("image_cache_key") and chunk.page_content}
+            if chunk.metadata.get("image_cache_key") and chunk.metadata.get(IMAGE_ASSET) and chunk.page_content}
+
+
+def check_images(collection, assets: ImageAssets) -> int:
+    count = 0
+    checked = set()
+    try:
+        for result in _records(collection, include=["metadatas"], where={"kind": IMAGE_KIND}):
+            for meta in result["metadatas"]:
+                key = meta.get(IMAGE_ASSET)
+                if key not in checked:
+                    assets.read(key)
+                    checked.add(key)
+                count += 1
+    except (OSError, ValueError) as exc:
+        raise ValueError("已发布的文档原图缺失或损坏，请重新构建知识库。") from exc
+    return count
 
 
 def _copy_source(target, original, source: str, url: str, expected: int) -> None:
@@ -162,8 +211,9 @@ def _digest(doc: Document) -> str:
     if isinstance(doc, SheetDocument):
         data = json.dumps([doc.metadata["title"], doc.grid], sort_keys=True, ensure_ascii=False)
     elif isinstance(doc, DocxDocument) and doc.image_chunks:
-        data = json.dumps([doc.page_content, [[item.metadata["image_cache_key"], item.page_content]
-                                             for item in doc.image_chunks]], ensure_ascii=False)
+        images = [[item.metadata["image_cache_key"], item.metadata[IMAGE_ASSET], item.page_content]
+                  for item in doc.image_chunks]
+        data = json.dumps([doc.page_content, images], ensure_ascii=False)
     else:
         data = doc.page_content
     return hashlib.sha256(data.encode()).hexdigest()
@@ -200,7 +250,7 @@ def _insert_source(target, doc: Document, embed_documents) -> int:
 
 def build_snapshot(
     store: SnapshotStore, documents: list[Document], sources_digest: str, embedding_model: str,
-    embed_documents, *, force: bool = False,
+    embed_documents, *, force: bool = False, staged_images: ImageAssets | None = None,
 ) -> tuple[Snapshot, dict[str, int]]:
     previous = store.active()
     reusable = bool(previous and not force and previous.embedding_model == embedding_model)
@@ -223,8 +273,13 @@ def build_snapshot(
     if previous and reusable and previous.sources_digest == sources_digest and not any(
         stats[key] for key in ("新增", "更新", "移除")
     ) and store.open(previous).count() == previous.count:
-        store.prune(previous.collection)
-        return previous, stats
+        try:
+            check_images(store.open(previous), store.images(previous))
+        except ValueError:
+            pass  # A successful rebuild can repair the sidecar without recomputing vectors.
+        else:
+            store.prune(previous.collection)
+            return previous, stats
 
     name = f"knowledge_feishu_{uuid4().hex}"
     target = store.client.create_collection(name, embedding_function=None)
@@ -243,9 +298,20 @@ def build_snapshot(
         snapshot = Snapshot(name, sources_digest, embedding_model, states)
         if target.count() != snapshot.count:
             raise ValueError("新索引记录数校验失败，未发布索引。")
+        image_keys = {chunk.metadata[IMAGE_ASSET] for doc in incoming.values() if isinstance(doc, DocxDocument)
+                      for chunk in doc.image_chunks}
+        assets = store.images(snapshot)
+        if image_keys:
+            if staged_images is None:
+                raise ValueError("没有可发布的文档原图。")
+            assets.directory.mkdir(mode=0o700)
+            for key in image_keys:
+                os.replace(staged_images.path(key), assets.path(key))
+        check_images(target, assets)
         store.publish(snapshot)
     except Exception:
         store.drop(name)
+        store._drop_images(name)
         raise
     store.prune(name)
     return snapshot, stats

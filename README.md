@@ -47,13 +47,13 @@ hf download BAAI/bge-large-zh-v1.5 --local-dir bge-large-zh-v1.5
 
 点击「构建本地知识库」即可处理 `urls` 里所有普通文档的图片，无须另配图片清单；旧的 `image_urls` 若还存在，会被忽略。应用需能通过飞书的「下载素材」接口读取图片。支持 JPEG、PNG 和 WebP，每张最多 8 MiB。GIF 直接跳过、单独计数，不发送给模型；附件、电子表格图片和外部嵌入不处理。
 
-建库识别图片和答疑回看原图会调用配置的 DeepSeek 接口；图片和正文一样，可用于群聊和私聊问答。本地索引不保存原图。要撤回某篇文档和它的图片，从运行环境的 `urls` 移除该来源、重建并重启；旧部署备份也可能包含提取内容。
+建库时下载原图，和 Chroma 检索记录一起发布。答疑时先用文字定位图片，再从同一快照读原图并交给 DeepSeek，不实时向飞书下载。旧快照没有原图，升级后需重建并重启一次；缺图时回退到正文。飞书删图、换图或撤权要等下一次同步、发布并重启后才反映到快照。部署包和历史备份也可能包含原图，请按知识库资料权限管理。
 
 ## 手工更新
 
 1. 停止正在运行的 Bot。按需要修改飞书正文或调整链接清单。
 2. 在管理面板点「构建本地知识库」，或执行 `python build_knowledge.py`。脚本读取正文和普通文档图片，复用未变更的向量及图片提取结果。`--force` 会强制重算并重新识别图片。
-3. 查看新增、更新、移除、跳过摘要，按需用 `python check_knowledge.py` 检查本地索引。要跑本机 Bot，运行 `tools/本机启动机器人.bat`。如果索引与当前清单不匹配，Bot 拒绝启动。
+3. 查看新增、更新、移除、跳过摘要，按需用 `python check_knowledge.py` 校验索引及原图的完整性。要跑本机 Bot，运行 `tools/本机启动机器人.bat`。如果索引与当前清单不匹配，Bot 拒绝启动。
 
 退出码 `0` 表示成功，`2` 表示已发布但有来源跳过或图片处理失败，`1` 表示未发布。单篇或单图读取失败时，旧记录不会纳入新版本；单图失败不阻止正文发布。若这次更新目的是删除或撤回资料，构建失败后先不要启动 Bot；应确认新索引发布成功。若需清空知识库，显式保存 `{"urls": []}` 并构建。不要同时运行多个构建进程，也不要在 Bot 运行时构建。
 
@@ -90,14 +90,36 @@ Windows 须已信任该服务器的 SSH 主机指纹，且 SSH 登录用户可�
 
 此脚本不上传知识库、`.env`、`local_state/`、`.venv` 或 `requirements.txt`，也不安装依赖。不要在上传期间启动机器人。只想本机校验、不连接服务器时，在项目目录运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\deploy\upload_python.ps1 -CheckOnly`。
 
+## 任务编辑器源码诊断
+
+Bot 在群聊和私聊中都能诊断报错截图、日志和引用追问，不需要配置群或人员名单。图片先由视觉模型逐字转录，再走与文字相同的分流。Bot 在本机/服务器按异常、索引中的栈帧路径和稀有标识符查独立快照，目前的源码来源是 `TaskEditorDataTools`。证据不足时请用户补充完整报错。命中的最多 5 段、合计 6,000 字符的源码发给模型解释，每条分析都要引用其中的连续原文。不发送完整日志和本机绝对路径。Bot 不从源码猜发布包、升级步骤或同步目录。
+
+在本机生成首份快照（不联网，不读未提交改动；确认目录范围和输出可发布）：
+
+```powershell
+.\.venv\Scripts\python.exe -B -m rag.diagnostic_index build --repo 'S:\SilverDev\Project\Designer\TaskEditorDataTools' --rev HEAD
+.\.venv\Scripts\python.exe -B -m rag.diagnostic_index check
+```
+
+需要回答「要拉哪些目录」时，给构建命令加 `--releases <审核后的 JSON 文件>`。文件是一组发布记录，每条填 `build`（用户可提供的构建号）、`revision`（完整 Git 提交）、`url`（HTTPS 发布说明）、`directories` 与 `steps`（字符串数组，不知道就留空数组）。没有已核实的构建记录可不提供该文件；不要把当前源码提交当作实际运行包的版本。
+
+本机启动/重启 Bot 即可读快照。云端先用现有 Python 上传流程部署新代码，再独立发布快照：
+
+```powershell
+.\deploy\upload_diagnostics.ps1 -CheckOnly
+.\deploy\upload_diagnostics.ps1 -Server user@host
+```
+
+这份索引包含源码原文，默认放在忽略跟踪的 `local_state/diagnostics/active.json`；不要提交或发布到飞书知识库。云端用同一服务用户通过 SSH 发布，私有目录只保留当前和上一份，原子切换并重启原本运行的服务；服务原本停止时保持停止。用 `-Rollback` 切回上一份。快照不存在或损坏时，普通问答和写表不受影响，诊断会说明暂不可用。普通看图依然会按原配置把用户发来的图片发给视觉模型，截图和日志请先去掉敏感信息。
+
 ## 任务检查白名单
 
-被 `@` 的负责人或指定维护者可以直接回复飞书里的 TaskTool「任务检查告警」原卡片。回复同时含有「白名单」和「加」时触发加入，同时含有「白名单」和「去」时触发去除，关键词不分先后（如「白名单麻烦加一下」「请把这个任务从白名单中去掉」）。同时含有「加」和「去」时不执行白名单操作。指令前可 `@` 本机器人。
+任何用户都可以直接回复当前会话里的 TaskTool「任务检查告警」原卡片，不限制群、操作者或确认人。回复同时含有「白名单」和「加」时触发加入，同时含有「白名单」和「去」时触发去除，关键词不分先后（如「白名单麻烦加一下」「请把这个任务从白名单中去掉」）。同时含有「加」和「去」时不执行白名单操作。指令前可 `@` 本机器人。
 
 原告警有多条规则时，两种卡片都可勾选一条或多条规则，再点「确认加入」或「确认去除」一次提交。也可在回复末尾用空格分隔并指定一条规则，如「帮我去除白名单 NoSavepointStepInterval」。Bot 只处理原告警里的这一个任务和选中的规则，跳过无需改动的记录，不会去除全规则白名单，并把结果汇总回复原告警。去除时删除匹配记录所在的整行，并调整规则列的合并范围；不要在同一工作表右侧并排放置其他数据。批量操作逐条写入，遇到错误时停止，已确认的写入保留。成功同步在线表后，TaskTool 才会使用更新后的白名单。
 
-1. 在 `.env` 设置在线表的 `CHECK_WHITELIST_WIKI_URL` 和「白名单」子表的 `CHECK_WHITELIST_SHEET_ID`，用 `ALLOWED_CHAT_IDS` 指定可执行写表指令的群，然后重启 Bot。此设置不限制普通问答。代办人可选填 `CHECK_WHITELIST_MAINTAINER_OPEN_IDS`。
-2. RAGRobot 和 TaskTool 推送使用同一个飞书应用。应用需要能读取原告警、发送回复并编辑目标表。Bot 只识别本应用在同群发送的标准原卡，并对照本机已有 TaskTool 规则及负责人映射核验；转发、普通问答、纯文本告警回退或仅 @ 兜底通知人的告警不写表。不需要改 Jenkins 或重发旧卡。TaskTool 若不在默认 SilverDev 路径，可填 `CHECK_WHITELIST_TASKTOOL_SCRIPT_DIR` 指向其 `TaskDataCheck/Script` 目录。
+1. 在 `.env` 设置在线表的 `CHECK_WHITELIST_WIKI_URL` 和「白名单」子表的 `CHECK_WHITELIST_SHEET_ID`，然后重启 Bot。旧版群和维护者名单配置不再生效；如不希望 Bot 写入，清空这两个表配置并重启。
+2. RAGRobot 和 TaskTool 推送使用同一个飞书应用。应用需要能读取原告警、发送回复并编辑目标表。Bot 只识别本应用在当前会话发送的标准原卡，并对照本机已有 TaskTool 规则及负责人映射核验写入内容；这不限制操作者是谁。转发、普通问答、纯文本告警回退或仅 @ 兜底通知人的告警不写表。不需要改 Jenkins 或重发旧卡。TaskTool 若不在默认 SilverDev 路径，可填 `CHECK_WHITELIST_TASKTOOL_SCRIPT_DIR` 指向其 `TaskDataCheck/Script` 目录。
 3. 如需点选确认，在飞书开发者后台「事件与回调 → 回调配置」用长连接订阅并发布 `card.action.trigger`。若群只订阅了 `@` 机器人的消息，回复时需 `@` Bot。先在测试群和表副本验证真实卡片读取、加入/去除和人员引用写入。
 
 `CHECK_WHITELIST_DB` 默认是 `local_state/check_whitelist.sqlite3`，包含审计、去重和故障恢复状态，以及去除前的单条记录，不要提交或在运行时删除。每个目标表只启动一个写入实例；维护者需要手动修改这个工作表或其结构时，先停 Bot 写入。遇到未确认的写入不会自动重试。停 Bot 后运行 `python -m document_actions.check_whitelist` 查看暂停记录，对照目标行修复并确认表格，再执行 `python -m document_actions.check_whitelist --release-after-repair <暂停记录中的ID>` 并重启。释放不会重放失败操作；如仍需处理，请在表格修复后发一条新回复。

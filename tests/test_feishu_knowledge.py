@@ -283,31 +283,44 @@ class SnapshotTests(unittest.TestCase):
 
 
 class BotTests(unittest.TestCase):
-    def test_whitelist_reply_bypasses_rag_and_uses_its_own_dedupe(self):
+    def test_whitelist_commands_in_group_and_private_chats_bypass_rag(self):
         # Command wording variants are covered by the protocol tests.
-        for prefix, command in (('', '帮我加白名单'), ('@_user_1 ', '帮我去除白名单'), ('@_user_1', '帮我加白名单')):
-            with self.subTest(prefix=prefix):
-                text = f'{command} NoSavepointStepInterval'
-                message = NS(chat_id='allowed', chat_type='group', message_id='om_reply', parent_id='om_alert',
-                             create_time=str(bot._BOT_START_TIME * 1000), message_type='text',
-                             mentions=[NS(key='@_user_1', id=NS(open_id='ou_bot'))] if prefix else [],
-                             content=json.dumps({'text': prefix + text}))
-                sender = NS(sender_type='user')
-                workflow = Mock(settings=NS(chats={'allowed'}))
-                with patch.object(bot, '_processed_ids', {'om_reply'}), patch.object(bot, '_quoted_message') as quote, \
-                        patch.object(bot, '_handle_text_message') as rag:
-                    bot.do_p2_im_message_receive_v1(NS(event=NS(sender=sender, message=message)), object(), workflow, 'ou_bot')
+        cases = (
+            ('group', '', '帮我加白名单 NoSavepointStepInterval'),
+            ('group', '@_user_1 ', '帮我去除白名单 NoSavepointStepInterval'),
+            ('group', '@_user_1', '帮我加白名单 NoSavepointStepInterval'),
+            ('p2p', '', '帮我加白名单'),
+        )
+        sender = NS(sender_type='user')
+        for chat_type, prefix, text in cases:
+            with self.subTest(chat_type=chat_type, prefix=prefix):
+                group = chat_type == 'group'
+                message = NS(
+                    chat_id=f'oc_{chat_type}', chat_type=chat_type, message_id='om_reply',
+                    parent_id='om_alert' if group else None, create_time=str(bot._BOT_START_TIME * 1000),
+                    message_type='text', mentions=[NS(key='@_user_1', id=NS(open_id='ou_bot'))] if prefix else [],
+                    content=json.dumps({'text': prefix + text}),
+                )
+                data = NS(event=NS(sender=sender, message=message))
+                workflow = Mock()
+                # A group command is still routed even if its ID is in the RAG dedupe set.
+                with (
+                    patch.object(bot, '_processed_ids', {'om_reply'} if group else set()),
+                    patch.object(bot, '_quoted_message') as quote,
+                    patch.object(bot, '_handle_text_message') as rag,
+                    patch('document_actions.check_whitelist.router.FeishuMessages') as feishu,
+                ):
+                    bot.do_p2_im_message_receive_v1(data, object(), workflow, 'ou_bot' if group else None)
                 workflow.enqueue.assert_called_once_with(message, sender, text)
                 quote.assert_not_called()
                 rag.assert_not_called()
+                feishu.assert_not_called()
 
-    def test_whitelist_notice_when_disabled_wrong_group_or_mention_not_ours(self):
-        enabled = Mock(settings=NS(chats={'allowed'}))
-        different_group = Mock(settings=NS(chats={'another'}))
+    def test_whitelist_notice_when_disabled_or_mention_not_ours(self):
+        enabled = Mock()
         sender = NS(sender_type='user')
         cases = [
             (None, [NS(key='@_user_1', id=NS(open_id='ou_bot'))], '@_user_1 帮我加白名单', '未配置可用'),
-            (different_group, [], '@_user_1 帮我加白名单', '当前群未启用'),
             (enabled, [NS(key='@_user_1', id=NS(open_id='ou_someone_else'))],
              '@_user_1 帮我加白名单', '只 @ 本机器人'),
             (enabled, [], '@_user_1 帮我加白名单', '只 @ 本机器人'),
@@ -328,47 +341,16 @@ class BotTests(unittest.TestCase):
                 self.assertEqual(args[:2], ('om_reply', 'om_reply'))
                 self.assertIn(expected, args[2])
         enabled.enqueue.assert_not_called()
-        different_group.enqueue.assert_not_called()
-
-    def test_plain_questions_work_in_groups_and_private_with_no_chat_configuration(self):
-        def event(chat_id, kind, sender_type="user"):
-            sender = NS(sender_type=sender_type, sender_id=NS(open_id="ou_user"))
-            return NS(event=NS(sender=sender, message=NS(
-                chat_id=chat_id, chat_type=kind, message_id="om_" + chat_id,
-                create_time=str(bot._BOT_START_TIME * 1000), message_type="text", content='{"text": "问题"}',
-            )))
-        retriever = object()
-        with patch.object(bot, "_processed_ids", set()), patch.object(config, "ALLOWED_CHAT_IDS", set()), \
-                patch.object(bot, "_handle_text_message") as handle:
-            bot.do_p2_im_message_receive_v1(event("group", "group"), retriever)
-            bot.do_p2_im_message_receive_v1(event("private", "p2p"), retriever)
-            bot.do_p2_im_message_receive_v1(event("app_text", "group", "app"), retriever)
-        self.assertEqual(handle.call_count, 2)
-        handle.assert_any_call("group", "问题", retriever, quoted="")
-        handle.assert_any_call("private", "问题", retriever, quoted="")
 
     def test_startup_without_write_chat_list(self):
-        with patch.multiple(config, ALLOWED_CHAT_IDS=set(), APP_ID="test", APP_SECRET="test", DEEPSEEK_API_KEY="test"), \
+        with patch.multiple(config, APP_ID="test", APP_SECRET="test", DEEPSEEK_API_KEY="test"), \
                 patch.object(bot, "load_sources", return_value=[]), patch.object(bot, "SnapshotStore") as store, \
                 patch.object(bot, "build_retriever"), patch.object(bot.lark.ws, "Client") as ws, \
                 patch.object(bot.check_whitelist.Settings, "from_env", return_value=None) as settings:
             store.return_value.open_active.return_value = NS(sources={}, count=0), Mock()
             self.assertEqual(bot.main(), 0)
         ws.return_value.start.assert_called_once()
-        settings.assert_called_once_with(config.BASE_DIR, set())
-
-    def test_private_chat_cannot_run_write_commands_even_if_listed(self):
-        workflow = Mock(settings=NS(chats={"oc_private"}))
-        message = NS(chat_id="oc_private", chat_type="p2p", message_id="om_dm",
-                     create_time=str(bot._BOT_START_TIME * 1000), message_type="text",
-                     content=json.dumps({"text": "帮我加白名单"}))
-        data = NS(event=NS(sender=NS(sender_type="user"), message=message))
-        with patch.object(bot, "_handle_text_message") as rag, \
-                patch("document_actions.check_whitelist.router.FeishuMessages") as feishu:
-            bot.do_p2_im_message_receive_v1(data, object(), workflow)
-        workflow.enqueue.assert_not_called()
-        rag.assert_not_called()
-        self.assertIn("当前群未启用", feishu.return_value.reply.call_args.args[2])
+        settings.assert_called_once_with(config.BASE_DIR)
 
 
 if __name__ == "__main__":
