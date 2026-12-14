@@ -28,11 +28,8 @@ _char_splitter = RecursiveCharacterTextSplitter(
 
 
 def split_document(doc: Document) -> list[Document]:
-    """将转成 Markdown 的飞书文档或工作表先按标题分段，再按字符切块。"""
-    try:
-        sections = _header_splitter.split_text(doc.page_content)
-        for section in sections:
-            section.metadata = {**section.metadata, **doc.metadata}
-        return _char_splitter.split_documents(sections)
-    except Exception:
-        return _char_splitter.split_documents([doc])
+    """将 Markdown 文档先按标题分段，再按字符切块。"""
+    sections = _header_splitter.split_text(doc.page_content)
+    for section in sections:
+        section.metadata = {**section.metadata, **doc.metadata}
+    return _char_splitter.split_documents(sections)

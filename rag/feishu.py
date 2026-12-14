@@ -21,7 +21,7 @@ from lark_oapi.core.model import BaseRequest
 from requests import RequestException
 
 from rag.doc_images import DocxDocument, ImageRef, SkipDocumentGif
-from rag.rows import SheetDocument
+from rag.rows import SheetDocument, column_name
 from utils.feishu_images import MAX_IMAGE_BYTES, image_mime_type
 
 
@@ -259,8 +259,7 @@ class FeishuDocs:
                 continue
             tab_title = _one_line(tab.title or "") or "工作表"
             label = f"{title} · {tab_title}"
-            result.append(SheetDocument(grid=records,
-                page_content=f"# {label}\n\n{_render_sheet_rows(records)}",
+            result.append(SheetDocument(page_content="", grid=records,
                 metadata={"source": f"feishu/sheets/{token}/{tab.sheet_id}.md", "title": label,
                           "url": f"{link.url.split('?', 1)[0]}?sheet={tab.sheet_id}"},
             ))
@@ -272,7 +271,7 @@ class FeishuDocs:
             row_end = min(row + 199, rows)
             for col in range(1, columns + 1, 50):
                 col_end = min(col + 49, columns)
-                cell_range = f"{sheet_id}!{_column_name(col)}{row}:{_column_name(col_end)}{row_end}"
+                cell_range = f"{sheet_id}!{column_name(col)}{row}:{column_name(col_end)}{row_end}"
                 # Sheets v2 values reads are not generated in the Python SDK.
                 request = (BaseRequest.builder().http_method(HttpMethod.GET)
                            .uri("/open-apis/sheets/v2/spreadsheets/:spreadsheet_token/values/:range")
@@ -321,14 +320,6 @@ def _sheet_values(response) -> list:
     return values
 
 
-def _column_name(number: int) -> str:
-    name = ""
-    while number:
-        number, remainder = divmod(number - 1, 26)
-        name = chr(65 + remainder) + name
-    return name
-
-
 def _cell_text(value) -> str:
     if isinstance(value, str):
         return value
@@ -342,23 +333,6 @@ def _cell_text(value) -> str:
         text = value.get("text")
         return text if isinstance(text, str) else ""
     return ""
-
-
-def _render_sheet_rows(records: dict[int, dict[int, str]]) -> str:
-    header_number = min(records)
-    headers = records[header_number]
-    lines = []
-    for number, cells in sorted(records.items()):
-        fields = []
-        for column, text in sorted(cells.items()):
-            col_name = _column_name(column)
-            if number == header_number or column not in headers:
-                label = col_name
-            else:
-                label = f"{headers[column][:80]}（{col_name}）"
-            fields.append(f"{label}：{text}")
-        lines.append(f"第 {number} 行：" + "；".join(fields))
-    return "\n".join(lines)
 
 
 def _text(field: Any) -> str:

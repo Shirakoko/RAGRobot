@@ -16,6 +16,7 @@ import build_knowledge
 import config
 from rag.feishu import FeishuDocs, FeishuError, SourceLink, load_sources, sources_digest
 from rag.retriever import build_retriever
+from rag.rows import row_documents
 from rag.store import SnapshotStore, build_snapshot, read_chunks
 
 
@@ -118,11 +119,12 @@ class LinksAndFeishuTests(unittest.TestCase):
         wiki = link("wiki", "Node", "Tab")
         documents, failed = build_knowledge.sync_documents([wiki, link("sheets", "Book", "Tab")], FeishuDocs(client))
         self.assertEqual(failed, 0)
-        self.assertEqual(len(documents), 1)
-        self.assertEqual(documents[0].metadata, {"source": "feishu/sheets/Book/Tab.md", "title": "任务表 · 主表", "url": wiki.url})
-        for text in ("第 2 行", "编号（A）：0", "状态（B）：FALSE", "备注（AY）：可用 链接", "第 201 行：编号（A）：下页记录"):
-            self.assertIn(text, documents[0].page_content)
-        self.assertNotIn("elsewhere.invalid", documents[0].page_content)
+        document, = documents
+        self.assertEqual(document.metadata, {"source": "feishu/sheets/Book/Tab.md", "title": "任务表 · 主表", "url": wiki.url})
+        self.assertEqual({row.metadata["row"]: row.page_content for row in row_documents(document)}, {
+            2: "任务表 · 主表 第 2 行：编号（A）：0；状态（B）：FALSE；备注（AY）：可用 链接",
+            201: "任务表 · 主表 第 201 行：编号（A）：下页记录",
+        })
         requests = [call.args[0] for call in client.request.call_args_list]
         self.assertEqual([request.paths["range"] for request in requests], list(responses))
         for request in requests:

@@ -48,18 +48,15 @@ class _KeywordRetriever(BaseRetriever):
 
 class _SimpleEnsembleRetriever(BaseRetriever):
     retrievers: list[BaseRetriever]
-    weights: list[float]
     limit: int | None = None
 
     def _get_relevant_documents(self, query: str, *, run_manager=None) -> list[Document]:
         scores: dict[str, float] = defaultdict(float)
         documents: dict[str, Document] = {}
-        for retriever, weight in zip(self.retrievers, self.weights):
-            if not weight:
-                continue
+        for retriever in self.retrievers:
             for rank, doc in enumerate(retriever.invoke(query), 1):
                 key = doc.id or f"{doc.metadata['source']}\n{doc.page_content}"
-                scores[key] += weight / (60 + rank)
+                scores[key] += 0.5 / (60 + rank)
                 documents[key] = doc
         return [documents[key] for key in sorted(scores, key=scores.get, reverse=True)[:self.limit or config.RAG_TOP_K]]
 
@@ -122,7 +119,7 @@ def build_retriever(collection, count: int, *, embed_query=None) -> GroundedRetr
         # BM25L keeps positive scores for exact hits even with very small corpora.
         bm25 = _KeywordRetriever(index=BM25L([tokenize(doc.page_content) for doc in rows]),
                                  documents=rows, tokenize=tokenize, pool_size=pool)
-        return _SimpleEnsembleRetriever(retrievers=[base, bm25], weights=[0.5, 0.5], limit=limit)
+        return _SimpleEnsembleRetriever(retrievers=[base, bm25], limit=limit)
 
     retriever = GroundedRetriever.create(hybrid(vector, texts, pool_size), texts)
     retriever.images = hybrid(image_vector, images, 8, 4)

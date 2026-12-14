@@ -62,7 +62,7 @@ def run(force: bool) -> int:
         print(f"[构建失败] 未发布新索引。{exc}", file=sys.stderr)
         return 1
     except Exception as exc:
-        print(f"[构建失败] 未发布新索引。请检查本地向量库与模型 ({type(exc).__name__})。", file=sys.stderr)
+        print(f"[构建失败] 未发布新索引。请检查文档分块、本地向量库或模型 ({type(exc).__name__})。", file=sys.stderr)
         return 1
     counts = "，".join(f"{name} {count}" for name, count in stats.items())
     print(f"{counts}，跳过 {failed}；已发布 {len(snapshot.sources)} 个来源（文档或工作表）、{snapshot.count} 个分块。")

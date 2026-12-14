@@ -17,7 +17,7 @@ def norm(text: str) -> str:
     return re.sub(r"\s+", "", unicodedata.normalize("NFKC", text)).casefold()
 
 
-def letter(number: int) -> str:
+def column_name(number: int) -> str:
     name = ""
     while number:
         number, remainder = divmod(number - 1, 26)
@@ -42,7 +42,7 @@ def row_documents(sheet: SheetDocument) -> list[Document]:
     rows = []
     for n in remaining or [first]:
         cells = grid[n]
-        fields = {letter(col): [headers.get(col, ""), aliases.get(col, ""), cells.get(col, "")]
+        fields = {column_name(col): [headers.get(col, ""), aliases.get(col, ""), cells.get(col, "")]
                   for col in sorted(headers.keys() | cells.keys())}
         parts = [f"{h or col}（{col}）：{value}" for col, (h, _, value) in fields.items() if value]
         meta = {**sheet.metadata, "kind": "sheet_row", "row": n,

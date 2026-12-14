@@ -2,7 +2,6 @@
 
 import json
 import re
-from collections import defaultdict
 from dataclasses import dataclass, field
 
 from langchain_core.documents import Document
@@ -53,7 +52,6 @@ class Answer:
     sources: dict[str, str] = field(default_factory=dict)
     context: list[dict] = field(default_factory=list)
     used: list[dict] = field(default_factory=list)
-    calls: int = 0
     validation: str = ""
 
 
@@ -260,7 +258,6 @@ async def answer_grounded(question: str, history: list[dict], retriever: Grounde
     focus = _NAME_LIST.search(question)
     name_list = focus[1] if focus and mode == "fact" else ""
     limit = 4 if name_list or _DETAIL.search(question) else {"fact": 2, "why": 2, "fix": 3}[mode]
-    result.calls = 1
     response = await get_llm().ainvoke(_prompt(question, mode, result.context, "、".join(names), limit, case, name_list),
                                       response_format={"type": "json_object"})
     claims, result.validation = _validate(response.content, result.context, limit, name_list)

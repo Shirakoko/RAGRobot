@@ -16,7 +16,7 @@ from rag.store import SnapshotStore, build_snapshot
 
 
 def sheet(side, grid):
-    return SheetDocument(grid=grid, page_content=f"表格 {side}", metadata={
+    return SheetDocument(page_content="", grid=grid, metadata={
         "title": f"任务action表 · {side}action", "url": f"https://example.test/{side}",
         "source": f"sheet/{side}",
     })
