@@ -16,13 +16,12 @@ from lark_oapi.api.im.v1 import CreateMessageRequest, CreateMessageRequestBody, 
 
 import config
 from document_actions import check_whitelist
+from rag.dialogue import TextReply, reply_to_text
 from rag.embedder import EmbeddingLoadError
 from rag.feishu import load_sources, sources_digest
-from rag.pipeline import rag_answer
 from rag.retriever import build_retriever
 from rag.store import SnapshotStore
 from rag.vision import answer_images
-from utils.conversation import append_history, clear_history, get_history
 from utils.feishu_images import ImageInputError, download_images, image_message
 from utils.markdown_to_lark import markdown_to_lark
 
@@ -176,33 +175,25 @@ def _send_message_sync(chat_id: str, text: str) -> None:
     _remember_sent(chat_id, message_id, text)
 
 
-def _handle_text_message(chat_id: str, sender_id: str, user_text: str, retriever, *, quoted: str = "") -> None:
-    """/reset 处理 + RAG 回答（在同步回调中用 asyncio.run 调用异步 RAG）。"""
-    if user_text.strip() == "/reset":
-        clear_history(chat_id, sender_id)
-        _send_message_sync(chat_id, "对话历史已清除，重新开始。")
-        return
-
-    history = get_history(chat_id, sender_id)
-    lark.logger.info(f"处理知识库问题 | 历史轮次: {len(history) // 2}")
-
+def _handle_text_message(chat_id: str, user_text: str, retriever, *, quoted: str = "") -> None:
+    """在现有同步回调中处理单轮文字问答。"""
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(
                 asyncio.run,
-                rag_answer(user_text, history, retriever, quoted=quoted, document_images=True),
+                reply_to_text(user_text, retriever, quoted=quoted),
             )
             reply = future.result()
     except Exception as e:
         detail = str(e) if isinstance(e, EmbeddingLoadError) else type(e).__name__
-        lark.logger.error(f"RAG 出错: {detail}")
-        reply = "抱歉，处理您的请求时出现了问题，请稍后再试。"
-    append_history(chat_id, sender_id, user_text, reply)
-    _send_message_sync(chat_id, reply)
+        lark.logger.error(f"文字问答出错: {detail}")
+        reply = TextReply("抱歉，处理您的请求时出现了问题，请稍后再试。", "error")
+    lark.logger.info(f"文字问答 | route={reply.route}")
+    _send_message_sync(chat_id, reply.body)
 
 
 def _handle_image_message(chat_id: str, user_text: str, refs: tuple[tuple[str, str], ...],
-                          history: list[dict], retriever, *, quoted: str) -> None:
+                          retriever, *, quoted: str) -> None:
     if not _image_slots.acquire(blocking=False):
         _send_message_sync(chat_id, "现在有几张图片正在处理中，请稍后再发。")
         return
@@ -211,7 +202,7 @@ def _handle_image_message(chat_id: str, user_text: str, refs: tuple[tuple[str, s
         try:
             try:
                 images = download_images(_client, refs)
-                reply = asyncio.run(answer_images(user_text, images, history, retriever, quoted=quoted))
+                reply = asyncio.run(answer_images(user_text, images, retriever, quoted=quoted))
             except ImageInputError as exc:
                 reply = str(exc)
             except Exception as exc:
@@ -264,7 +255,7 @@ def do_p2_im_message_receive_v1(data: lark.im.v1.P2ImMessageReceiveV1, retriever
         raw_text = content.get("text", "") if kind == "text" else media.text
         if not isinstance(raw_text, str):
             return
-        # Only plain user text enters the existing command router.
+        # Only plain user text can trigger the whitelist workflow.
         if kind == "text" and check_whitelist.route_message(
             message, sender, raw_text, workflow=whitelist, client=_client, app_id=config.APP_ID,
             bot_open_id=bot_open_id,
@@ -273,7 +264,7 @@ def do_p2_im_message_receive_v1(data: lark.im.v1.P2ImMessageReceiveV1, retriever
 
         user_text = check_whitelist.without_credentials(_MENTION_PLACEHOLDER.sub("", raw_text)).strip()
         direct_parent = getattr(message, "parent_id", None)
-        inspect_parent = bool(direct_parent and user_text != "/reset" and (raw_text.strip() or media.keys))
+        inspect_parent = bool(direct_parent and (raw_text.strip() or media.keys))
         if kind != "text" and not (media.keys or inspect_parent):
             return
         if kind == "text" and not user_text and not inspect_parent:
@@ -313,8 +304,7 @@ def do_p2_im_message_receive_v1(data: lark.im.v1.P2ImMessageReceiveV1, retriever
                     parent_text = _trim_quote(_sent_messages.get((chat_id, direct_parent), ""))
         if refs:
             # Retain picture order, including repeats, for "first vs. second" questions.
-            _handle_image_message(chat_id, user_text, tuple(refs), list(get_history(chat_id, sender_id)),
-                                  retriever, quoted=parent_text or "")
+            _handle_image_message(chat_id, user_text, tuple(refs), retriever, quoted=parent_text or "")
             return
         if kind != "text" or not user_text:
             return
@@ -338,7 +328,7 @@ def do_p2_im_message_receive_v1(data: lark.im.v1.P2ImMessageReceiveV1, retriever
             lark.logger.info(f"短时间重复消息已忽略: {msg_id}")
             return
         _remember_sent(chat_id, msg_id, user_text)
-        _handle_text_message(chat_id, sender_id, user_text, retriever, quoted=quoted)
+        _handle_text_message(chat_id, user_text, retriever, quoted=quoted)
 
     except Exception as e:
         lark.logger.error(f"处理消息异常: {type(e).__name__}")

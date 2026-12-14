@@ -60,13 +60,15 @@ async def _image_answer(question: str, query: str, retriever: GroundedRetriever)
 
 
 async def rag_answer(user_message: str, history: list[dict], retriever: GroundedRetriever, *, quoted: str = "",
-                     document_images: bool = False) -> str:
+                     document_images: bool = False, search_query: str = "") -> str:
     images_enabled = document_images and retriever.images is not None
-    explicit = images_enabled and asks_about_image(user_message)
-    if explicit and (reply := await _image_answer(user_message, user_message, retriever)):
+    picture_question = f"{user_message}\n检索主题：{search_query}" if search_query else user_message
+    explicit = images_enabled and asks_about_image(picture_question)
+    if explicit and (reply := await _image_answer(picture_question, picture_question, retriever)):
         return reply
-    result = await answer_grounded(user_message, history, retriever, quoted=quoted, get_llm=get_llm)
+    result = await answer_grounded(user_message, history, retriever, quoted=quoted, get_llm=get_llm,
+                                   search_query=search_query)
     if images_enabled and not explicit and result.route == "document" and not result.used:
-        if reply := await _image_answer(user_message, result.query or user_message, retriever):
+        if reply := await _image_answer(picture_question, result.query or user_message, retriever):
             return reply
     return with_sources(result.body, result.sources)

@@ -32,8 +32,8 @@ def _field(payload: dict, name: str) -> str:
     return value.strip() if isinstance(value, str) else ""
 
 
-async def answer_images(question: str, images: list[tuple[str, bytes]], history: list[dict],
-                        retriever: GroundedRetriever, *, quoted: str = "") -> str:
+async def answer_images(question: str, images: list[tuple[str, bytes]], retriever: GroundedRetriever,
+                        *, quoted: str = "") -> str:
     internal = bool(_INTERNAL.search(question))
     payload = {
         "question": question or _DEFAULT_QUESTION,
@@ -62,7 +62,7 @@ async def answer_images(question: str, images: list[tuple[str, bytes]], history:
         clues = [quoted] if quoted else []
         if observations:
             clues.append("图片线索（仅供检索）：\n" + observations[:1500])
-        return await rag_answer(search[:600] or question, history, retriever, quoted="\n\n".join(clues))
+        return await rag_answer(search[:600] or question, [], retriever, quoted="\n\n".join(clues))
     if route == "visual":
         return _field(result, "answer") or _UNREADABLE
     return _UNREADABLE

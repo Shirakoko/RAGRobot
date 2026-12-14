@@ -25,10 +25,6 @@ RAG_TOP_K = int(os.getenv("RAG_TOP_K", "5"))
 RAG_CONTEXT_MAX_CHARS = int(os.getenv("RAG_CONTEXT_MAX_CHARS", "6000"))
 USE_HYBRID = os.getenv("USE_HYBRID", "false").lower() == "true"
 
-# 对话
-MAX_HISTORY_TURNS = int(os.getenv("MAX_HISTORY_TURNS", "10"))
-HISTORY_TTL_MINUTES = int(os.getenv("HISTORY_TTL_MINUTES", "30"))
-
 # 机器人
 BOT_PERSONA = os.getenv("BOT_PERSONA", "")
 

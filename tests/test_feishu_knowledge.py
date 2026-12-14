@@ -344,8 +344,8 @@ class BotTests(unittest.TestCase):
             bot.do_p2_im_message_receive_v1(event("private", "p2p"), retriever)
             bot.do_p2_im_message_receive_v1(event("app_text", "group", "app"), retriever)
         self.assertEqual(handle.call_count, 2)
-        handle.assert_any_call("group", "ou_user", "问题", retriever, quoted="")
-        handle.assert_any_call("private", "ou_user", "问题", retriever, quoted="")
+        handle.assert_any_call("group", "问题", retriever, quoted="")
+        handle.assert_any_call("private", "问题", retriever, quoted="")
 
     def test_startup_without_write_chat_list(self):
         with patch.multiple(config, ALLOWED_CHAT_IDS=set(), APP_ID="test", APP_SECRET="test", DEEPSEEK_API_KEY="test"), \

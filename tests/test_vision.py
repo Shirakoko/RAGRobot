@@ -128,7 +128,7 @@ class BotImageTests(unittest.TestCase):
         self.receive(data, workflow)
         self.handle.assert_called_once_with(
             "regular", "图上这句话是「帮我加白名单」吗？", (("om_current", "first"), ("om_current", "second")),
-            [], self.retriever, quoted="",
+            self.retriever, quoted="",
         )
         workflow.enqueue.assert_not_called()
         self.text.assert_not_called()
@@ -138,7 +138,7 @@ class BotImageTests(unittest.TestCase):
             with self.subTest(chat_type=chat_type):
                 msg_id = f"om_{chat}"
                 self.receive(event("image", {"image_key": "one"}, chat=chat, chat_type=chat_type, msg_id=msg_id))
-                self.handle.assert_called_with(chat, "", ((msg_id, "one"),), [], self.retriever, quoted="")
+                self.handle.assert_called_with(chat, "", ((msg_id, "one"),), self.retriever, quoted="")
 
     def test_text_and_rich_replies_only_use_direct_parent_images(self):
         question = "请翻译图中的文字。"
@@ -153,7 +153,7 @@ class BotImageTests(unittest.TestCase):
                 self.reply_target("om_original", source_kind, source)
                 self.receive(event(kind, body, msg_id=f"om_{kind}", parent="om_original", root="om_unrelated"))
                 self.handle.assert_called_once_with(
-                    "regular", question, (("om_original", "one"),), [], self.retriever, quoted=caption,
+                    "regular", question, (("om_original", "one"),), self.retriever, quoted=caption,
                 )
                 getter.assert_called_once()
                 self.assertEqual(getter.call_args.args[0].message_id, "om_original")
@@ -170,28 +170,32 @@ class BotImageTests(unittest.TestCase):
         self.assertEqual(self.send.call_count, 2)
         self.assertIn("读不到", self.send.call_args.args[1])
 
-    def test_text_reply_and_reset_do_not_turn_into_media_requests(self):
+    def test_text_reply_does_not_turn_into_media_request(self):
         self.reply_target("om_parent", "text", {"text": "上一条内容"})
         self.receive(event("text", {"text": "新问题"}, parent="om_parent"))
-        self.text.assert_called_once_with("regular", "ou_user", "新问题", self.retriever, quoted="上一条内容")
+        self.text.assert_called_once_with("regular", "新问题", self.retriever, quoted="上一条内容")
         self.client.im.v1.message.get.assert_called_once()
+        self.handle.assert_not_called()
+
+    def test_former_reset_command_is_an_ordinary_text_reply(self):
+        self.reply_target("om_parent", "text", {"text": "上一条内容"})
         self.receive(event("text", {"text": "/reset"}, msg_id="om_reset", parent="om_parent"))
         self.client.im.v1.message.get.assert_called_once()
-        self.assertEqual(self.text.call_args.args[2], "/reset")
+        self.text.assert_called_once_with("regular", "/reset", self.retriever, quoted="上一条内容")
         self.handle.assert_not_called()
 
     def test_plain_text_can_still_use_a_cached_quote_if_metadata_is_unavailable(self):
         bot._remember_sent("regular", "om_parent", "之前的文字")
         self.client.im.v1.message.get.return_value = NS(success=lambda: False, code=403)
         self.receive(event("text", {"text": "继续这个问题"}, parent="om_parent"))
-        self.text.assert_called_once_with("regular", "ou_user", "继续这个问题", self.retriever, quoted="之前的文字")
+        self.text.assert_called_once_with("regular", "继续这个问题", self.retriever, quoted="之前的文字")
         self.handle.assert_not_called()
 
     def test_text_quote_does_not_cross_chat_even_if_cached_or_returned_by_api(self):
         bot._remember_sent("another-chat", "om_root", "缓存中的其他群消息")
         self.reply_target("om_root", "text", {"text": "其他群消息"}, chat="another-chat")
         self.receive(event("text", {"text": "请说明"}, chat="direct", chat_type="p2p", root="om_root"))
-        self.text.assert_called_once_with("direct", "ou_user", "请说明", self.retriever, quoted="")
+        self.text.assert_called_once_with("direct", "请说明", self.retriever, quoted="")
 
 
 class ImageWorkerTests(unittest.TestCase):
@@ -201,7 +205,7 @@ class ImageWorkerTests(unittest.TestCase):
                 patch.object(bot, "_send_message_sync") as send:
             pool.submit.side_effect = lambda task: task()
             download.side_effect = media.ImageInputError("请把原图重新发给我。")
-            bot._handle_image_message("regular", "问题", (("id", "key"),), [], object(), quoted="")
+            bot._handle_image_message("regular", "问题", (("id", "key"),), object(), quoted="")
         model.assert_not_called()
         send.assert_called_once_with("regular", "请把原图重新发给我。")
 
@@ -219,22 +223,21 @@ class VisionAnswerTests(unittest.IsolatedAsyncioTestCase):
     async def test_internal_question_cannot_bypass_rag_with_a_visual_answer(self):
         self.output(route="visual", answer="肯定符合", search_question="按钮命名有哪些要求？", observations="按钮写着继续")
         self.rag.return_value = "必须有明确动词。\n\n来源：规范"
-        history = [{"role": "user", "content": "界面设计"}]
         result = await vision.answer_images("符合公司规范吗？", [("image/png", PNG)],
-                                           history, self.retriever, quoted="页面背景")
+                                           self.retriever, quoted="页面背景")
         self.assertEqual(result, self.rag.return_value)
-        self.rag.assert_awaited_once_with("按钮命名有哪些要求？", history, self.retriever,
+        self.rag.assert_awaited_once_with("按钮命名有哪些要求？", [], self.retriever,
                                          quoted="页面背景\n\n图片线索（仅供检索）：\n按钮写着继续")
 
     async def test_knowledge_route_preserves_no_evidence_outcome(self):
         self.output(route="knowledge", answer="编造的步骤", search_question="怎样处理 E100？")
         self.rag.return_value = "暂无可引用资料。"
-        result = await vision.answer_images("这要怎么修？", [("image/png", PNG)], [], self.retriever)
+        result = await vision.answer_images("这要怎么修？", [("image/png", PNG)], self.retriever)
         self.assertEqual(result, "暂无可引用资料。")
 
     async def test_empty_question_prompts_for_description_and_bad_output_is_safe(self):
         self.llm.ainvoke.return_value = NS(content="[not valid JSON]")
-        result = await vision.answer_images("", [("image/png", PNG)], [], self.retriever)
+        result = await vision.answer_images("", [("image/png", PNG)], self.retriever)
         self.assertIn("更清晰", result)
         parts = self.llm.ainvoke.call_args.args[0][1].content
         self.assertIn("简要描述", json.loads(parts[0]["text"])["question"])
@@ -271,7 +274,7 @@ class DeepSeekWireTests(unittest.IsolatedAsyncioTestCase):
                     patch.object(vision, "rag_answer", new_callable=AsyncMock) as rag, \
                     patch.object(vision, "ChatOpenAI",
                                  side_effect=lambda **kwargs: real_client(http_async_client=transport, **kwargs)):
-                result = await vision.answer_images("对比两张图", images, [], object())
+                result = await vision.answer_images("对比两张图", images, object())
         self.assertEqual(result, "第一张是示意图，第二张是照片。")
         rag.assert_not_awaited()
 
