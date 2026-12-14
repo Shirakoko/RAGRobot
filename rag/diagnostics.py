@@ -384,7 +384,8 @@ async def _operational_advice(trace: Trace, retriever: object) -> str:
     question = _doc_question(trace)
     if not question:
         return ""
-    reply = await rag_answer(question, [], retriever, intent=KnowledgeIntent(mode="fix"), search_query=question)
+    reply = await rag_answer(question, [], retriever, intent=KnowledgeIntent(mode="fix", detailed=True),
+                             search_query=question, document_images=True)
     body = reply.strip()
     if not body or body in {NO_EVIDENCE, BAD_OUTPUT}:
         return ""
@@ -472,8 +473,8 @@ class Diagnostics:
                 outcome = "explained" if claims else "unverified"
             except Exception:
                 claims, outcome = [], "explanation_failed"
-            explanation = ("当前源码中的候选原因：\n" + "\n".join(f"- {claim}" for claim in claims)
-                           if claims else "当前源码中的候选原因：\n已定位到相关源码，但还不能确认根因。")
+            explanation = ("报错原因：\n" + "\n".join(f"- {claim}" for claim in claims)
+                           if claims else "已定位到相关源码，但还不能确认根因。")
             notes = _call_notes(index, evidence.anchors, selected)
             advice = await _documented_fix(trace, retriever)
             heading = trace.heading

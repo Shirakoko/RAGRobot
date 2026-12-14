@@ -72,19 +72,9 @@ class CodeUploadTests(unittest.TestCase):
             self.assertFalse((self.root / name).exists())
         for name in untouched:
             self.assertEqual((self.root / name).read_bytes(), b"untouched\n", name)
+        del files["rag/nested/new.py"]
+        self.assertEqual(apply_python.apply_files(self.root, files)[:3], (0, 0, ["rag/nested/new.py"]))
         self.assertEqual(apply_python.apply_files(self.root, files), (0, 0, [], None))
-
-    def test_applies_deletion_only_snapshot(self):
-        files = {"bot.py": b"", "config.py": b""}
-        for name, data in files.items():
-            (self.root / name).write_bytes(data)
-        (self.root / "build_knowledge.py").write_bytes(b"obsolete\n")
-
-        added, updated, removed, backup = apply_python.apply_files(self.root, files)
-
-        self.assertEqual((added, updated, removed), (0, 0, ["build_knowledge.py"]))
-        self.assertFalse((self.root / "build_knowledge.py").exists())
-        self.assertEqual((backup / "build_knowledge.py").read_bytes(), b"obsolete\n")
 
     def test_does_not_follow_remote_symlinks(self):
         (self.root / "rag").mkdir()

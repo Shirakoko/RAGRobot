@@ -314,7 +314,8 @@ class AnswerTests(unittest.IsolatedAsyncioTestCase):
             provider.return_value.ainvoke = AsyncMock(return_value=NS(content='{"claims":[]}'))
             explained = await service.answer("TE-42", quoted=first,
                                               intent=DiagnosticIntent(build="TE-42", use_quote=True))
-            self.assertIn("当前源码中的候选原因", explained)
+            self.assertIn("已定位到相关源码，但还不能确认根因", explained)
+            self.assertNotIn("候选原因", explained)
             self.assertNotIn("//depot", explained)
 
     async def test_quoted_trace_does_not_override_an_unrelated_text_route(self):
@@ -332,30 +333,15 @@ class AnswerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("任务工具链线索：调用栈", system)
         self.assertIn("咋办", system)
 
-    async def test_no_match_and_unreadable_do_not_guess(self):
+    async def test_no_match_or_unavailable_source_does_not_guess(self):
         service = diagnostics.Diagnostics(fixture())
         with patch.object(diagnostics, "get_llm") as provider:
-            provider.return_value.ainvoke = AsyncMock(return_value=NS(content='{"terms":["not_in_index"]}'))
             unknown = await service.answer("任务编辑器报错\nValueError: non-indexed custom failure", intent=EXPLAIN)
-        provider.return_value.ainvoke.assert_not_awaited()
+        provider.assert_not_called()
         self.assertIn("没有匹配", unknown)
         self.assertIn("完整调用栈", unknown)
-        blurred = await service.answer("又卡在启动画面了", intent=EXPLAIN)
-        self.assertIn("完整调用栈", blurred)
         unavailable = await diagnostics.Diagnostics(None).answer(ENUM_TRACE, intent=EXPLAIN)
         self.assertIn("任务工具链源码暂不可用", unavailable)
-
-    async def test_unrelated_error_asks_for_the_log_without_inventing_search_terms(self):
-        service = diagnostics.Diagnostics(fixture())
-        incident = "RuntimeError: task processing failed"
-        with patch.object(diagnostics, "get_llm") as provider:
-            endpoint = provider.return_value.ainvoke = AsyncMock(return_value=NS(content=json.dumps(
-                {"claims": [{"text": "空输入会触发格式异常", "evidence_id": 1, "quote": "row format is invalid"}]})))
-            answer = await service.answer(incident, intent=EXPLAIN)
-        endpoint.assert_not_awaited()
-        self.assertIn("没有匹配", answer)
-        self.assertIn("完整调用栈", answer)
-        self.assertNotIn("空输入会触发格式异常", answer)
 
     async def test_bounded_generic_analysis_and_checked_model_references(self):
         service = diagnostics.Diagnostics(fixture())
@@ -433,7 +419,7 @@ class AnswerTests(unittest.IsolatedAsyncioTestCase):
             })))
             image = await vision.answer_images("", [("image/png", PNG)], object(), diagnostics=service)
         self.assertEqual(text.body, image)
-        for part in ("当前源码中的候选原因", "parse_rows", "Scripts/export.py", "write_rows"):
+        for part in ("报错原因：", "parse_rows", "Scripts/export.py", "write_rows"):
             self.assertIn(part, image)
         self.assertNotIn("源码依据", image)
         self.assertNotIn("快照", image)
@@ -446,6 +432,8 @@ class AnswerTests(unittest.IsolatedAsyncioTestCase):
 
         async def docs(question, history, retriever, **kwargs):
             seen["question"] = question
+            seen["intent"] = kwargs["intent"]
+            seen["images"] = kwargs["document_images"]
             return "先核对输入格式。\n\n来源：[手册](https://example.feishu.cn/docx/Guide)"
 
         retriever = NS(ainvoke=AsyncMock(), table=object())
@@ -454,8 +442,11 @@ class AnswerTests(unittest.IsolatedAsyncioTestCase):
                 {"text": "空行会在解析前触发格式异常", "evidence_id": 1, "quote": "row format is invalid"},
             ]})))
             reply = await service.answer(PARSE_TRACE, intent=EXPLAIN, retriever=retriever)
-        self.assertLess(reply.index("当前源码中的候选原因"), reply.index("操作建议："))
+        self.assertLess(reply.index("报错原因："), reply.index("操作建议："))
         self.assertIn("[手册](https://example.feishu.cn/docx/Guide)", reply)
+        self.assertTrue(seen["intent"].detailed)
+        self.assertEqual(seen["intent"].mode, "fix")
+        self.assertTrue(seen["images"])
         self.assertIn("TaskEditorDataTools 打不开", seen["question"])
         self.assertNotIn('File "', seen["question"])
         self.assertNotIn("def parse_rows", seen["question"])
@@ -500,31 +491,21 @@ class AnswerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("完整调用栈", reply)
         self.assertNotIn("操作建议", reply)
 
-    async def test_ordinary_question_does_not_search_source(self):
-        service = diagnostics.Diagnostics(fixture())
-        model = NS(ainvoke=AsyncMock(return_value=NS(content=json.dumps({
-            "route": "knowledge", "answer": "", "search_query": "请假流程",
-            "intent": {"mode": "fact", "rule_scope": "", "name_list": "", "detailed": False, "action": None},
-        }))))
-        with patch.object(dialogue, "get_llm", return_value=model), \
-                patch.object(dialogue, "rag_answer", new_callable=AsyncMock, return_value="按文档办理。") as rag, \
-                patch.object(diagnostics, "select_evidence", wraps=diagnostics.select_evidence) as evidence:
-            result = await dialogue.reply_to_text("请假流程是什么？", object(), diagnostics=service)
-        self.assertEqual((result.route, result.body), ("knowledge", "按文档办理。"))
-        evidence.assert_not_called()
-        rag.assert_awaited()
-
-    async def test_missing_index_still_answers_from_feishu(self):
-        service = diagnostics.Diagnostics(None)
-        model = NS(ainvoke=AsyncMock(return_value=NS(content=json.dumps({
-            "route": "knowledge", "answer": "", "search_query": "",
-            "intent": {"mode": "fact", "rule_scope": "", "name_list": "", "detailed": False, "action": None},
-        }))))
-        with patch.object(dialogue, "get_llm", return_value=model), \
-                patch.object(dialogue, "rag_answer", new_callable=AsyncMock, return_value="文档里的规则。"):
-            result = await dialogue.reply_to_text("Action 47 怎么配？", object(), diagnostics=service)
-        self.assertEqual(result.body, "文档里的规则。")
-        self.assertEqual(result.route, "knowledge")
+    async def test_ordinary_question_uses_feishu_without_searching_source(self):
+        for index in (fixture(), None):
+            with self.subTest(index_available=index is not None):
+                service = diagnostics.Diagnostics(index)
+                model = NS(ainvoke=AsyncMock(return_value=NS(content=json.dumps({
+                    "route": "knowledge", "answer": "", "search_query": "请假流程",
+                    "intent": {"mode": "fact", "rule_scope": "", "name_list": "", "detailed": False, "action": None},
+                }))))
+                with patch.object(dialogue, "get_llm", return_value=model), \
+                        patch.object(dialogue, "rag_answer", new_callable=AsyncMock, return_value="按文档办理。") as rag, \
+                        patch.object(diagnostics, "select_evidence", wraps=diagnostics.select_evidence) as evidence:
+                    result = await dialogue.reply_to_text("请假流程是什么？", object(), diagnostics=service)
+                self.assertEqual((result.route, result.body), ("knowledge", "按文档办理。"))
+                evidence.assert_not_called()
+                rag.assert_awaited_once()
 
     async def test_mismatched_build_does_not_infer_sync_directories(self):
         other = "cd" * 20

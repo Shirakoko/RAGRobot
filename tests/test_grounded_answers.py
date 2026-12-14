@@ -214,6 +214,34 @@ class GroundedTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("QuestMain", prompt)
         model.ainvoke.assert_awaited_once()
 
+    async def test_detailed_fix_keeps_the_documented_steps(self):
+        steps = (
+            "先把单元格改成整数。",
+            "再核对字段名与属性定义是否一致。",
+            "然后重新打开任务资产。",
+            "若仍失败就检查该列的类型定义。",
+            "最后保存分表并重新加载。",
+        )
+        page = "\n".join(steps)
+        doc = Document(page_content=page, metadata={"title": "解析手册", "url": "https://example.test/parse"})
+        claims = [{"text": step, "evidence_id": 1, "quote": step} for step in steps]
+        r, get_llm, model = self.setup_retrieval(claims, [doc])
+        result = await answer_grounded("这个报错怎么处理？", [], r, quoted="", get_llm=get_llm,
+                                       intent=KnowledgeIntent(mode="fix", detailed=True))
+        self.assertEqual(result.body, "\n".join(f"- {step}" for step in steps))
+        prompt = model.ainvoke.await_args.args[0][0].content
+        self.assertIn("按证据中「修复方法」的原有步骤写清", prompt)
+        self.assertIn("最多 8 个条目", prompt)
+        self.assertNotIn("不要", prompt)
+
+        r, get_llm, model = self.setup_retrieval(claims, [doc])
+        brief = await answer_grounded("这个报错怎么处理？", [], r, quoted="", get_llm=get_llm,
+                                      intent=KnowledgeIntent(mode="fix"))
+        self.assertEqual(brief.body, "\n".join(f"- {step}" for step in steps[:3]))
+        brief_prompt = model.ainvoke.await_args.args[0][0].content
+        self.assertIn("只给原文明确支持的下一步", brief_prompt)
+        self.assertIn("最多 3 个条目", brief_prompt)
+
     async def test_partial_answer_only_returns_supported_claims(self):
         valid = {"text": OTHER.page_content, "evidence_id": 1, "quote": OTHER.page_content}
         for extra in ("另一个模板需要 8888。", "其余部分，本轮资料未能确认。",

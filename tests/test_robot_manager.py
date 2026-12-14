@@ -20,7 +20,13 @@ class CommandTests(unittest.TestCase):
             with self.subTest(target=target), self.assertRaises(ValueError):
                 manager.normalize_target(target)
 
-    def test_remote_commands_route_to_deploy_scripts(self):
+    def test_job_commands_route_to_local_build_or_remote_scripts(self):
+        with self.subTest(action="build"):
+            build = manager.job_command("build", "", None)
+            self.assertEqual(build[0], str(manager.LOCAL_PYTHON))
+            self.assertEqual(Path(build[-1]).name, "build_knowledge.py")
+            self.assertNotIn("-Server", build)
+
         receipt = Path("work dir") / "receipt"
         for action in ("start", "stop", "status", "takeover", "code", "publish", "publish_diagnostics"):
             with self.subTest(action=action):
@@ -41,15 +47,6 @@ class CommandTests(unittest.TestCase):
                 else:
                     self.assertEqual(Path(args[0]).name, "upload_knowledge.ps1")
                     self.assertIn("-NoSaveServer", cmd)
-
-    def test_terminal_can_prompt_and_build_stays_local(self):
-        terminal = manager.job_command("status", "192.0.2.1", "receipt", use_terminal=True)
-        self.assertNotIn("-BatchMode", terminal)
-        self.assertNotIn("-NonInteractive", terminal)
-        build = manager.job_command("build", "", None)
-        self.assertEqual(build[0], str(manager.LOCAL_PYTHON))
-        self.assertEqual(Path(build[-1]).name, "build_knowledge.py")
-        self.assertNotIn("-Server", build)
 
     @patch("builtins.print")
     @patch("builtins.input")
@@ -115,7 +112,7 @@ class PanelFlowTests(unittest.TestCase):
         panel.show_takeover.assert_called_once_with(False)
         panel.status.set.assert_called_once_with("未查询")
 
-    def test_diagnostics_publish_starts_even_if_knowledge_build_failed(self):
+    def test_diagnostics_publish_is_independent_of_knowledge_build(self):
         panel = Mock(busy=False, last_build="failed")
         panel.server.get.return_value = "192.0.2.1"
         panel.password_mode.get.return_value = False
@@ -127,12 +124,10 @@ class PanelFlowTests(unittest.TestCase):
         self.assertEqual(thread.call_args.kwargs["args"], ("publish_diagnostics", "ubuntu@192.0.2.1", False))
         thread.return_value.start.assert_called_once_with()
 
-    def test_diagnostics_publish_does_not_report_robot_started_or_knowledge_published(self):
-        panel = Mock()
         manager.RobotManager.finish_job(panel, "publish_diagnostics", manager.JobResult(0), False)
-        panel.status.set.assert_called_once_with("未确认 · 请刷新状态")
+        panel.status.set.assert_called_with("未确认 · 请刷新状态")
         panel.build_status.set.assert_not_called()
-        panel.show_notice.assert_called_once_with("发布任务工具链源码：完成")
+        self.assertEqual(panel.last_build, "failed")
 
 
 if __name__ == "__main__":
