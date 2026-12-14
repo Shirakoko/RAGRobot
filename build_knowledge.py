@@ -68,7 +68,8 @@ def run(force: bool) -> int:
     print(f"{counts}，跳过 {failed}；已发布 {len(snapshot.sources)} 个来源（文档或工作表）、{snapshot.count} 个分块。")
     if indexer is not None:
         image = indexer.stats
-        print(f"文档图片：新增识别 {image.indexed}，复用 {image.reused}，无可索引内容 {image.skipped}，失败 {image.failed}。")
+        print(f"文档图片：新增识别 {image.indexed}，复用 {image.reused}，跳过 GIF {image.skipped_gif}，"
+              f"无可索引内容 {image.skipped}，失败 {image.failed}。")
         failed += image.failed
     print("请重启机器人使本次同步生效。")
     return 2 if failed else 0

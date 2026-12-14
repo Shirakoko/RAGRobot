@@ -35,6 +35,10 @@ class DocxDocument(Document):
     image_chunks: list[Document]
 
 
+class SkipDocumentGif(Exception):
+    """Document GIFs are intentionally not indexed or sent to the model."""
+
+
 @dataclass(frozen=True)
 class ImageRef:
     block_id: str
@@ -49,6 +53,7 @@ class ImageStats:
     indexed: int = 0
     reused: int = 0
     skipped: int = 0
+    skipped_gif: int = 0
     failed: int = 0
 
 
@@ -105,6 +110,9 @@ class ImageIndexer:
                     f"图注：{ref.caption}" if ref.caption else "", f"相邻正文：{ref.nearby}" if ref.nearby else "",
                 ) if part)
                 self.stats.indexed += 1
+        except SkipDocumentGif:
+            self.stats.skipped_gif += 1
+            return None
         except Exception as exc:
             # Provider exceptions may echo request bodies. Log the type, never the payload.
             _LOG.warning("文档图片未索引 (%s)", type(exc).__name__)
@@ -166,6 +174,8 @@ async def _answer(question, query, retriever, listed, current, download, get_llm
             image = await download(doc)
             if await check(doc) is not None:
                 images[i] = image
+        except SkipDocumentGif:
+            continue
         except Exception as exc:
             _LOG.warning("飞书原图下载失败 (%s)", type(exc).__name__)
     images = {i: image for i, image in images.items() if listed(eligible[i])}

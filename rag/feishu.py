@@ -20,7 +20,7 @@ from lark_oapi.core.exception import ObtainAccessTokenException
 from lark_oapi.core.model import BaseRequest
 from requests import RequestException
 
-from rag.doc_images import DocxDocument, ImageRef
+from rag.doc_images import DocxDocument, ImageRef, SkipDocumentGif
 from rag.rows import SheetDocument
 from utils.feishu_images import MAX_IMAGE_BYTES, image_mime_type
 
@@ -298,9 +298,13 @@ def _media_bytes(response) -> tuple[str, bytes]:
         raise FeishuError("飞书未返回图片素材。")
     with response.file as stream:
         data = stream.read(MAX_IMAGE_BYTES + 1)
-    if len(data) > MAX_IMAGE_BYTES or not (mime := image_mime_type(data)):
-        raise FeishuError("文档图片超过 8 MiB 或不是 JPEG、PNG、WebP。")
-    return mime, data
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        raise SkipDocumentGif
+    if len(data) > MAX_IMAGE_BYTES:
+        raise FeishuError("文档图片超过 8 MiB。")
+    if mime := image_mime_type(data):
+        return mime, data
+    raise FeishuError("文档图片不是 JPEG、PNG 或 WebP。")
 
 
 def _sheet_values(response) -> list:
