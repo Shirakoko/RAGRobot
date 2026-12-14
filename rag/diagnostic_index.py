@@ -1,4 +1,4 @@
-"""Build and read the private TaskEditorDataTools source-directory index."""
+"""Build and read the TaskEditorDataTools source used as the task toolchain library."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ import argparse
 import ast
 from collections import defaultdict
 from dataclasses import dataclass, asdict
-from hashlib import sha256
 from io import BytesIO
 import json
 import os
@@ -24,7 +23,6 @@ MAX_BLOB = 8 * 1024 * 1024
 MAX_SNAPSHOT = 32 * 1024 * 1024
 MAX_CHUNK = 1200
 REVISION = re.compile(r"(?:[a-f0-9]{40}|[a-f0-9]{64})")
-SNAPSHOT_ID = re.compile(r"[a-f0-9]{64}")
 BUILD_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _PATH_PART = re.compile(r"[\w][\w .-]*\Z")
 _PYTHON_SUFFIXES = {".py", ".pyi", ".pyw", ".spec"}
@@ -119,10 +117,8 @@ class Release:
 
 
 class Index:
-    def __init__(self, source_id: str, chunks: tuple[Chunk, ...], releases: tuple[Release, ...],
-                 calls: tuple[Call, ...] = (), *, from_workspace: bool = False):
-        self.source_id = source_id
-        self.legacy_revision = None if from_workspace else source_id
+    def __init__(self, chunks: tuple[Chunk, ...], releases: tuple[Release, ...] = (),
+                 calls: tuple[Call, ...] = ()):
         self.chunks = chunks
         self.calls = calls
         self.releases = {item.build.casefold(): item for item in releases}
@@ -191,17 +187,7 @@ def _read_json(path: Path) -> object:
     return json.loads(raw)
 
 
-_SCHEMA_FIELDS = {
-    1: {"schema", "revision", "chunks", "releases"},
-    2: {"schema", "revision", "chunks", "releases", "calls"},
-    3: {"schema", "snapshot_id", "chunks", "releases", "calls"},
-}
-
-
-def _snapshot_id(payload: dict) -> str:
-    data = {key: value for key, value in payload.items() if key != "snapshot_id"}
-    encoded = json.dumps(data, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    return sha256(encoded).hexdigest()
+_LIBRARY_FIELDS = {"chunks", "calls", "releases"}
 
 
 def _call(raw: dict, symbols: dict[str, set[str]]) -> Call:
@@ -219,15 +205,10 @@ def _call(raw: dict, symbols: dict[str, set[str]]) -> Call:
 
 def load_index(path: Path) -> Index:
     raw = _read_json(path)
-    schema = raw.get("schema") if isinstance(raw, dict) else None
-    if (type(schema) is not int or schema not in _SCHEMA_FIELDS or set(raw) != _SCHEMA_FIELDS[schema]
-            or not isinstance(raw["chunks"], list) or not raw["chunks"]):
-        raise ValueError("unsupported or empty diagnostic snapshot")
-    from_workspace = schema == 3
-    source_id = raw["snapshot_id" if from_workspace else "revision"]
-    if (not isinstance(source_id, str) or not (SNAPSHOT_ID if from_workspace else REVISION).fullmatch(source_id)
-            or (from_workspace and source_id != _snapshot_id(raw))):
-        raise ValueError("invalid diagnostic snapshot identity")
+    if (not isinstance(raw, dict) or set(raw) != _LIBRARY_FIELDS
+            or not isinstance(raw["chunks"], list) or not raw["chunks"]
+            or not isinstance(raw["calls"], list)):
+        raise ValueError("invalid toolchain source file")
     chunks = tuple(_chunk(item) for item in raw["chunks"])
     sizes: dict[str, int] = {}
     end_by_path: dict[str, int] = {}
@@ -238,12 +219,8 @@ def load_index(path: Path) -> Index:
         end_by_path[item.path] = item.end
         if item.symbol:
             symbols[item.path].add(item.symbol)
-    calls = ()
-    if schema >= 2:
-        if not isinstance(raw["calls"], list):
-            raise ValueError("invalid call list")
-        calls = tuple(_call(item, symbols) for item in raw["calls"])
-    return Index(source_id, chunks, _releases(raw["releases"]), calls, from_workspace=from_workspace)
+    calls = tuple(_call(item, symbols) for item in raw["calls"])
+    return Index(chunks, _releases(raw["releases"]), calls)
 
 
 def _symbols(tree: ast.Module, count: int) -> list[str]:
@@ -635,10 +612,9 @@ def build_index(repo: Path, output: Path, release_file: Path | None = None) -> I
             symbols[chunk.path].add(chunk.symbol)
     calls = tuple(edge for edge in extract_calls(files)
                   if edge.caller in symbols[edge.caller_path] and edge.callee in symbols[edge.callee_path])
-    payload = {"schema": 3, "chunks": [asdict(c) for c in chunks],
+    payload = {"chunks": [asdict(c) for c in chunks],
                "calls": [asdict(edge) for edge in calls],
                "releases": [asdict(item) for item in releases]}
-    payload["snapshot_id"] = _snapshot_id(payload)
     output.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     staged_path = None
     try:
@@ -668,24 +644,24 @@ def main() -> int:
         if args.command == "locate-repo":
             repo = source_repo()
             if repo is None:
-                cli.exit(1, "Task editor source repo was not found.\n")
+                cli.exit(1, "Task toolchain source directory was not found.\n")
             print(repo)
             return 0
         if args.command == "build":
             repo = args.repo if args.repo is not None else source_repo()
             if repo is None or not repo.is_dir():
-                cli.exit(1, "Task editor source directory was not found. Set TASK_EDITOR_REPO or pass --repo.\n")
+                cli.exit(1, "Task toolchain source directory was not found. Set TASK_EDITOR_REPO or pass --repo.\n")
             index = build_index(repo, args.output, args.releases)
         else:
             index = load_index(args.input)
     except SyntaxError as exc:
         if exc.filename and allowed_source(exc.filename):
-            cli.exit(1, f"Diagnostic snapshot {args.command} failed: invalid Python syntax in "
+            cli.exit(1, f"Toolchain source {args.command} failed: invalid Python syntax in "
                      f"{exc.filename}:{exc.lineno or 1}.\n")
-        cli.exit(1, f"Diagnostic snapshot {args.command} failed (SyntaxError).\n")
+        cli.exit(1, f"Toolchain source {args.command} failed (SyntaxError).\n")
     except (OSError, ValueError, RecursionError) as exc:
-        cli.exit(1, f"Diagnostic snapshot {args.command} failed ({type(exc).__name__}).\n")
-    print(f"Diagnostic snapshot {index.source_id[:12]}: {len(index.chunks)} chunks, "
+        cli.exit(1, f"Toolchain source {args.command} failed ({type(exc).__name__}).\n")
+    print(f"Toolchain source: {len(index.chunks)} chunks, "
           f"{len(index.calls)} calls, {len(index.releases)} releases.")
     return 0
 

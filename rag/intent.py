@@ -16,7 +16,7 @@ KNOWLEDGE_GUIDE = """知识库分支的 intent：
   sides 只填客户端或服务端，未指定留空。明确问列号时填 columns（例如 ["G"]）；问已知字段时使用 action_fields 中的原名，未知字段保留用户的名称，不猜近似字段。未指定字段或列时使用默认功能描述。sheet 和 row 只在明确指定工作表名或行号时填写。
 - search_query 只在补全指代或改写能显著改善检索时填写，保留原有标识符与编号，不增加事实。"""
 DIAGNOSTIC_SCHEMA = '"diagnostic":{"mode":"explain","build":"","use_quote":false}'
-DIAGNOSTIC_GUIDE = """任务编辑器运行异常、Python 调用栈诊断或该编辑器的发布/同步记录查询用 diagnostics；
+DIAGNOSTIC_GUIDE = """任务工具链运行异常、Python 调用栈诊断或该工具链的发布/同步记录查询用 diagnostics；
 翻译日志、询问普通图标、任务数据检查告警等不走源码诊断。带归一化诊断签名的引用只在当前问题承接该诊断时才用。
 diagnostic.mode：查发布包、升级步骤、同步目录或发布说明用 release，其余诊断用 explain。
 diagnostic.build 逐字抄录问题或相关引用中明确的构建号，不要从异常值推断；确实承接引用时 diagnostic.use_quote 为 true。"""

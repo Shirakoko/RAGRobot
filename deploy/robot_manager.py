@@ -30,7 +30,7 @@ LABELS = {
     "code": "上传机器人代码",
     "build": "构建本地知识库",
     "publish": "发布知识库到云端",
-    "publish_diagnostics": "发布源码索引到云端",
+    "publish_diagnostics": "发布任务工具链源码",
 }
 STATES = {
     "active": "运行中",
@@ -195,12 +195,12 @@ class RobotManager:
         ttk.Label(knowledge_buttons, textvariable=self.build_status).pack(side="left", padx=(8, 0))
         ttk.Label(knowledge, text="本机构建前请先停本机机器人；云端发布会短暂停服，成功后自动启动。").pack(anchor="w", pady=(4, 0))
 
-        diagnostics = ttk.LabelFrame(page, text="任务编辑器源码索引", padding=10)
+        diagnostics = ttk.LabelFrame(page, text="任务工具链源码", padding=10)
         diagnostics.pack(fill="x", pady=(10, 0))
         diagnostics_buttons = ttk.Frame(diagnostics)
         diagnostics_buttons.pack(fill="x")
         self.add_button(diagnostics_buttons, "publish_diagnostics")
-        ttk.Label(diagnostics, text="扫描当前源码目录（含未提交和新增文件）；内容更新后，运行中的云端机器人会短暂重启。").pack(anchor="w", pady=(4, 0))
+        ttk.Label(diagnostics, text="扫描本机 TaskEditorDataTools 目录（含未提交和新增文件）。不重启机器人。").pack(anchor="w", pady=(4, 0))
 
         ttk.Label(page, textvariable=self.activity).pack(anchor="w", pady=(10, 4))
         self.log = ScrolledText(page, wrap="word", height=10, state="disabled")

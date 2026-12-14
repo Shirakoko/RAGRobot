@@ -1,7 +1,6 @@
 param(
     [string]$Server,
     [switch]$CheckOnly,
-    [switch]$Rollback,
     [switch]$BatchMode,
     [string]$Snapshot
 )
@@ -14,30 +13,27 @@ $sshOptions = @('-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=20')
 if ($BatchMode) { $sshOptions += @('-o', 'BatchMode=yes') }
 
 try {
-    if ($Rollback -and $CheckOnly) { throw 'Use either -Rollback or -CheckOnly.' }
-    if (-not $Rollback) {
-        if ($Snapshot) {
-            if (-not (Test-Path -LiteralPath $Snapshot -PathType Leaf)) { throw 'Diagnostic snapshot was not found.' }
-            $Snapshot = (Resolve-Path -LiteralPath $Snapshot).Path
-        }
-        $python = Join-Path $repo '.venv\Scripts\python.exe'
-        Push-Location -LiteralPath $repo
-        try {
-            if ($Snapshot) {
-                & $python -B -m rag.diagnostic_index check --input $Snapshot
-                if ($LASTEXITCODE -ne 0) { throw 'Invalid local snapshot. Nothing was uploaded.' }
-            } else {
-                $temporarySnapshot = Join-Path ([IO.Path]::GetTempPath()) "rag-diagnostic-$([guid]::NewGuid().ToString('N')).json"
-                Write-Host 'Scanning the task editor source directory as it is now...'
-                & $python -B -m rag.diagnostic_index build --output $temporarySnapshot
-                if ($LASTEXITCODE -ne 0) { throw 'Cannot index the source directory. Nothing was uploaded.' }
-                $Snapshot = $temporarySnapshot
-            }
-        } finally {
-            Pop-Location
-        }
-        if ($CheckOnly) { exit 0 }
+    if ($Snapshot) {
+        if (-not (Test-Path -LiteralPath $Snapshot -PathType Leaf)) { throw 'Toolchain source file was not found.' }
+        $Snapshot = (Resolve-Path -LiteralPath $Snapshot).Path
     }
+    $python = Join-Path $repo '.venv\Scripts\python.exe'
+    Push-Location -LiteralPath $repo
+    try {
+        if ($Snapshot) {
+            & $python -B -m rag.diagnostic_index check --input $Snapshot
+            if ($LASTEXITCODE -ne 0) { throw 'Invalid toolchain source file. Nothing was uploaded.' }
+        } else {
+            $temporarySnapshot = Join-Path ([IO.Path]::GetTempPath()) "rag-toolchain-$([guid]::NewGuid().ToString('N')).json"
+            Write-Host 'Scanning the task toolchain source directory as it is now...'
+            & $python -B -m rag.diagnostic_index build --output $temporarySnapshot
+            if ($LASTEXITCODE -ne 0) { throw 'Cannot read the source directory. Nothing was uploaded.' }
+            $Snapshot = $temporarySnapshot
+        }
+    } finally {
+        Pop-Location
+    }
+    if ($CheckOnly) { exit 0 }
 
     $serverFile = Join-Path $repo 'local_state\knowledge_upload_server.txt'
     if (-not $Server -and (Test-Path -LiteralPath $serverFile -PathType Leaf)) {
@@ -53,23 +49,20 @@ try {
     }
     if ($Server -notlike '*@*') { $Server = "ubuntu@$Server" }
 
-    $arguments = 'rollback'
-    if (-not $Rollback) {
-        $id = [guid]::NewGuid().ToString('N')
-        $digest = (Get-FileHash -LiteralPath $Snapshot -Algorithm SHA256).Hash.ToLowerInvariant()
-        $remoteStage = "/opt/sptaskrobot/.diagnostic-upload-$id"
-        & ssh.exe @sshOptions $Server "umask 077 && mkdir -m 700 -- '$remoteStage'"
-        if ($LASTEXITCODE -ne 0) { throw 'Could not create a private staging directory.' }
-        $stage = $remoteStage
-        & scp.exe @sshOptions $Snapshot "${Server}:$stage/snapshot.json"
-        if ($LASTEXITCODE -ne 0) { throw 'Upload failed. The live snapshot was not changed.' }
-        $arguments = "publish '$id' '$digest'"
-    }
+    $id = [guid]::NewGuid().ToString('N')
+    $digest = (Get-FileHash -LiteralPath $Snapshot -Algorithm SHA256).Hash.ToLowerInvariant()
+    $remoteStage = "/opt/sptaskrobot/.diagnostic-upload-$id"
+    & ssh.exe @sshOptions $Server "umask 077 && mkdir -m 700 -- '$remoteStage'"
+    if ($LASTEXITCODE -ne 0) { throw 'Could not create a private staging directory.' }
+    $stage = $remoteStage
+    & scp.exe @sshOptions $Snapshot "${Server}:$stage/source.json"
+    if ($LASTEXITCODE -ne 0) { throw 'Upload failed. The toolchain source on the server was not changed.' }
+    $arguments = "publish '$id' '$digest'"
 
     $script = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'apply_diagnostics.sh')).Replace("`r`n", "`n")
     $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($script))
     & ssh.exe @sshOptions $Server "printf '%s' '$encoded' | base64 -d | /bin/bash -s -- $arguments"
-    if ($LASTEXITCODE -ne 0) { throw 'The server did not confirm the diagnostic snapshot switch.' }
+    if ($LASTEXITCODE -ne 0) { throw 'The server did not accept the toolchain source.' }
     $stage = $null
     exit 0
 } catch {
@@ -81,6 +74,6 @@ try {
     }
     if ($stage) {
         # Only clean this invocation's confirmed UUID staging directory.
-        & ssh.exe @sshOptions $Server "if test -d '$stage' && ! test -L '$stage'; then rm -f -- '$stage/snapshot.json'; rmdir -- '$stage'; fi"
+        & ssh.exe @sshOptions $Server "if test -d '$stage' && ! test -L '$stage'; then rm -f -- '$stage/source.json'; rmdir -- '$stage'; fi"
     }
 }

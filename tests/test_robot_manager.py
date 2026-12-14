@@ -132,7 +132,7 @@ class PanelFlowTests(unittest.TestCase):
         manager.RobotManager.finish_job(panel, "publish_diagnostics", manager.JobResult(0), False)
         panel.status.set.assert_called_once_with("未确认 · 请刷新状态")
         panel.build_status.set.assert_not_called()
-        panel.show_notice.assert_called_once_with("发布源码索引到云端：完成")
+        panel.show_notice.assert_called_once_with("发布任务工具链源码：完成")
 
 
 if __name__ == "__main__":

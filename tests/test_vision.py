@@ -229,6 +229,24 @@ class VisionAnswerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("简要描述", json.loads(parts[0]["text"])["question"])
         self.rag.assert_not_awaited()
 
+    async def test_recognized_image_log_is_only_a_summary_for_router_and_knowledge(self):
+        observed = "C:/private/person/data_loader.py | parse_rows"
+        question = '看操作手册\nFile "quoted.py", line 12, in private_function\nValueError: PRIVATE_MESSAGE'
+        self.output(visible_text=observed, diagnostic_clues={"frames": [
+            {"path": "C:/private/person/data_loader.py", "function": "parse_rows", "excerpt": observed},
+        ]})
+        self.rag.return_value = "参见操作手册。"
+        decision = dialogue.TextDecision("knowledge", search_query="操作手册")
+        with patch.object(vision, "classify_text", new_callable=AsyncMock, return_value=decision) as route:
+            reply = await vision.answer_images(question, [("image/png", PNG)], self.retriever)
+        self.assertEqual(reply, self.rag.return_value)
+        self.assertIn("原文未发送", route.await_args.args[1])
+        payload = self.rag.await_args.args[0] + self.rag.await_args.kwargs["quoted"]
+        self.assertIn("原文未发送", payload)
+        for raw in ("private/person", "parse_rows", "private_function", "PRIVATE_MESSAGE", "quoted.py"):
+            self.assertNotIn(raw, route.await_args.args[1])
+            self.assertNotIn(raw, payload)
+
 
 class DeepSeekWireTests(unittest.IsolatedAsyncioTestCase):
     async def test_comparison_sends_images_in_order_and_answers_without_rag(self):

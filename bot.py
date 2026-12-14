@@ -370,8 +370,7 @@ def main() -> int:
 
     diagnostics = Diagnostics.open(DIAGNOSTIC_INDEX_PATH)
     if diagnostics.index is not None:
-        label = "旧提交快照" if diagnostics.index.legacy_revision else "目录快照"
-        print(f"任务编辑器诊断: {label} {diagnostics.index.source_id[:12]}")
+        print(f"任务工具链源码: {len(diagnostics.index.chunks)} 段")
 
     whitelist = None
     try:

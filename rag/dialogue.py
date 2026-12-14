@@ -8,7 +8,8 @@ from dataclasses import dataclass, field
 from langchain_core.messages import HumanMessage, SystemMessage
 
 import config
-from rag.diagnostics import Diagnostics, routing_text
+from rag.diagnostic_trace import routing_text
+from rag.diagnostics import Diagnostics
 from rag.intent import (DIAGNOSTIC_GUIDE, DIAGNOSTIC_SCHEMA, DiagnosticIntent, KNOWLEDGE_GUIDE,
                         KNOWLEDGE_SCHEMA, KnowledgeIntent, read_diagnostic, read_knowledge, text_field)
 from rag.pipeline import get_llm, rag_answer
