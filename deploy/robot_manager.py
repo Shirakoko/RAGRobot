@@ -20,6 +20,7 @@ LOCAL_PYTHON = ROOT / ".venv" / "Scripts" / "python.exe"
 SERVER_FILE = ROOT / "local_state" / "knowledge_upload_server.txt"
 SERVER_PATTERN = re.compile(r"(?:[A-Za-z0-9_][A-Za-z0-9_.-]*@)?[A-Za-z0-9][A-Za-z0-9.-]*")
 CONTROL = {"start", "stop", "status", "takeover"}
+PUBLISH_ACTIONS = {"publish", "publish_diagnostics"}
 TAKEOVER_REQUIRED = 10  # Returned by the remote start helper before changing a manual instance.
 LABELS = {
     "start": "启动远端机器人",
@@ -29,6 +30,7 @@ LABELS = {
     "code": "上传机器人代码",
     "build": "构建本地知识库",
     "publish": "发布知识库到云端",
+    "publish_diagnostics": "发布源码索引到云端",
 }
 STATES = {
     "active": "运行中",
@@ -71,6 +73,8 @@ def job_command(action, target, state_file, use_terminal=False):
         command.append(str(DEPLOY / "upload_python.ps1"))
     elif action == "publish":
         command += [str(DEPLOY / "upload_knowledge.ps1"), "-NoSaveServer"]
+    elif action == "publish_diagnostics":
+        command.append(str(DEPLOY / "upload_diagnostics.ps1"))
     else:
         raise ValueError("未知的管理操作。")
     command += ["-Server", target]
@@ -118,7 +122,7 @@ def run_job(action, target, use_terminal, log):
 
 
 def terminal_main(action, target, state_file):
-    if action not in CONTROL | {"code", "publish"}:
+    if action not in CONTROL | PUBLISH_ACTIONS | {"code"}:
         return 1
     print(f"{LABELS[action]}：{target}", flush=True)
     try:
@@ -150,8 +154,8 @@ class RobotManager:
         self.activity = tk.StringVar(value="就绪")
 
         root.title("飞书 RAG 机器人管理")
-        root.geometry("900x580")
-        root.minsize(680, 440)
+        root.geometry("900x640")
+        root.minsize(680, 500)
         root.protocol("WM_DELETE_WINDOW", self.close)
 
         page = ttk.Frame(root, padding=16)
@@ -189,7 +193,14 @@ class RobotManager:
         for action in ("build", "publish"):
             self.add_button(knowledge_buttons, action)
         ttk.Label(knowledge_buttons, textvariable=self.build_status).pack(side="left", padx=(8, 0))
-        ttk.Label(knowledge, text="本机构建前请先停本机机器人；云端发布会短暂停服，并按默认分支同步诊断索引，成功后自动启动。").pack(anchor="w", pady=(4, 0))
+        ttk.Label(knowledge, text="本机构建前请先停本机机器人；云端发布会短暂停服，成功后自动启动。").pack(anchor="w", pady=(4, 0))
+
+        diagnostics = ttk.LabelFrame(page, text="任务编辑器源码索引", padding=10)
+        diagnostics.pack(fill="x", pady=(10, 0))
+        diagnostics_buttons = ttk.Frame(diagnostics)
+        diagnostics_buttons.pack(fill="x")
+        self.add_button(diagnostics_buttons, "publish_diagnostics")
+        ttk.Label(diagnostics, text="扫描当前源码目录（含未提交和新增文件）；内容更新后，运行中的云端机器人会短暂重启。").pack(anchor="w", pady=(4, 0))
 
         ttk.Label(page, textvariable=self.activity).pack(anchor="w", pady=(10, 4))
         self.log = ScrolledText(page, wrap="word", height=10, state="disabled")
@@ -245,7 +256,7 @@ class RobotManager:
             return
         if action == "takeover" and not self.takeover_available:
             return
-        if action in {"build", "code", "publish"} and not LOCAL_PYTHON.is_file():
+        if action in PUBLISH_ACTIONS | {"build", "code"} and not LOCAL_PYTHON.is_file():
             self.show_notice("本机环境未初始化：请先运行「tools → 初始化环境.bat」。")
             return
         try:
@@ -258,7 +269,7 @@ class RobotManager:
         use_terminal = action != "build" and self.password_mode.get()
         self.set_busy(True)
         self.activity.set(f"正在{LABELS[action]}…")
-        if action in CONTROL or action == "publish":
+        if action in CONTROL | PUBLISH_ACTIONS:
             self.show_takeover(False)
             self.status.set("待确认")
         if action == "build":
@@ -306,6 +317,8 @@ class RobotManager:
             self.status.set("发布时已启动（active）" if result.code == 0 else "未确认 · 请刷新状态")
             if result.code == 0:
                 self.build_status.set("本地知识库已发布到云端")
+        elif action == "publish_diagnostics":
+            self.status.set("未确认 · 请刷新状态")
         elif action == "build":
             if result.code == 0:
                 self.last_build = "ok"

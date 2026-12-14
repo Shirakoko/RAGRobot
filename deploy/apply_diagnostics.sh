@@ -92,6 +92,10 @@ else
     [[ -f "$source" ]] || { echo 'No previous diagnostic snapshot.' >&2; exit 1; }
 fi
 "$root/.venv/bin/python" -B -m rag.diagnostic_index check --input "$source"
+if [[ "$mode" == publish && -f "$active" ]] && cmp -s -- "$source" "$active"; then
+    echo 'Diagnostic source content is unchanged; no restart needed.'
+    exit 0
+fi
 
 work=$(mktemp -d "$vault/.switch-XXXXXXXX")
 install -m 600 -- "$source" "$work/next"

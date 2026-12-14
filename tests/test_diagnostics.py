@@ -2,7 +2,6 @@ from collections import OrderedDict
 from dataclasses import asdict
 import json
 from pathlib import Path
-import subprocess
 import tempfile
 from types import SimpleNamespace as NS
 import unittest
@@ -10,8 +9,8 @@ from unittest.mock import AsyncMock, patch
 
 import bot
 from rag import diagnostics, dialogue, vision
-from rag.diagnostic_index import (Call, Index, Release, build_index, default_ref, extract_calls,
-                                 load_index, source_chunks, source_repo, sync_decision)
+from rag.diagnostic_index import (Call, Index, Release, build_index, extract_calls,
+                                 load_index, source_chunks, source_repo)
 from rag.intent import DiagnosticIntent
 from tests.test_vision import PNG, event
 
@@ -39,96 +38,84 @@ def fixture(*releases):
 
 
 class IndexTests(unittest.TestCase):
-    def test_build_uses_git_objects_and_filters_configs_and_embedded_credentials(self):
-        with tempfile.TemporaryDirectory() as work, patch.dict("os.environ", {"GIT_CONFIG_COUNT": "0"}):
+    def test_build_reads_current_directory_without_git_and_filters_private_files(self):
+        with tempfile.TemporaryDirectory() as work:
             repo = Path(work).resolve()
-
-            def git(*args):
-                process = subprocess.run(["git", *args], cwd=repo, capture_output=True)
-                self.assertEqual(process.returncode, 0, process.stderr.decode(errors="replace"))
-                return process.stdout
-
-            git("init", "--template=", "-q")
             (repo / "Datastruct").mkdir()
             (repo / "Scripts").mkdir()
-            (repo / "FutureLib").mkdir()
             (repo / "Tests").mkdir()
             (repo / "build").mkdir()
+            (repo / ".venv").mkdir()
             source = repo / "Datastruct" / "schema.py"
-            source.write_text("import enum\nfrom Scripts.export import write_rows\n\n"
-                              "class ETaskVersion(enum.Enum):\n    V9_9 = '9.9'\n\n"
-                              "def publish(raw):\n    return write_rows(raw)\n\n"
-                              "api_key = (\n    'DEMO_KEY_NOT_FOR_EXPORT'\n)\n", encoding="utf-8")
+            source.write_text("old_content = 1\n", encoding="utf-8")
             (repo / "Scripts" / "export.py").write_text("def write_rows(raw):\n    return raw\n", encoding="utf-8")
-            (repo / "FutureLib" / "tool.py").write_text("def run():\n    return 1\n", encoding="utf-8")
-            (repo / "Tests" / "test_schema.py").write_text("def test_hidden():\n    return 'TEST_SHOULD_NOT_INDEX'\n",
-                                                          encoding="utf-8")
+            (repo / "Tests" / "test_schema.py").write_text("def test_example():\n    return 1\n", encoding="utf-8")
+            (repo / "run.bat").write_text("@echo off\nset password=HIDE_SHELL_SECRET\npython Scripts/export.py\n",
+                                          encoding="utf-8")
             (repo / "build" / "generated.py").write_text("BUILD_SHOULD_NOT_INDEX = True\n", encoding="utf-8")
-            (repo / "setup.py").write_text("SETUP_SHOULD_NOT_INDEX = True\n", encoding="utf-8")
+            (repo / ".venv" / "local.py").write_text("ENV_SHOULD_NOT_INDEX = True\n", encoding="utf-8")
             (repo / "Datastruct" / "config.py").write_text("SETTINGS_SHOULD_NOT_INDEX = True\n", encoding="utf-8")
             (repo / "config.yaml").write_text("key: no\n", encoding="utf-8")
-            git("add", ".")
-            git("-c", "user.name=Test", "-c", "user.email=test@example.test", "-c", "commit.gpgsign=false",
-                "commit", "-qm", "test fixture")
-            source.write_text("different_dirty_content = 1\n", encoding="utf-8")
             output = repo / "active.json"
-            index = build_index(repo, "HEAD", output)
-            self.assertEqual(index.revision, git("rev-parse", "HEAD").decode().strip())
+            previous = build_index(repo, output)
+            source.write_text("from Scripts.export import write_rows\n\ndef publish(raw):\n    return write_rows(raw)\n"
+                              "\napi_key = (\n    'DEMO_KEY_NOT_FOR_EXPORT'\n)\n", encoding="utf-8")
+            (repo / "FutureLib").mkdir()
+            (repo / "FutureLib" / "新工具.py").write_text("def run():\n    return 'current source'\n", encoding="utf-8")
+            index = build_index(repo, output)
+            self.assertIsNone(index.legacy_revision)
+            self.assertNotEqual(index.source_id, previous.source_id)
             self.assertEqual({c.path for c in index.chunks},
-                             {"Datastruct/schema.py", "Scripts/export.py", "FutureLib/tool.py"})
+                             {"Datastruct/schema.py", "Scripts/export.py", "FutureLib/新工具.py",
+                              "Tests/test_schema.py", "run.bat"})
             self.assertIn(Call("Datastruct/schema.py", "publish", "Scripts/export.py", "write_rows"), index.calls)
-            self.assertTrue(any("9.9" in c.text for c in index.chunks))
             snapshot = output.read_text(encoding="utf-8")
-            for forbidden in ("DEMO_KEY_NOT_FOR_EXPORT", "SETTINGS_SHOULD_NOT_INDEX", "different_dirty_content",
-                              "TEST_SHOULD_NOT_INDEX", "BUILD_SHOULD_NOT_INDEX", "SETUP_SHOULD_NOT_INDEX"):
+            self.assertIn("current source", snapshot)
+            for forbidden in ("DEMO_KEY_NOT_FOR_EXPORT", "SETTINGS_SHOULD_NOT_INDEX", "old_content",
+                              "BUILD_SHOULD_NOT_INDEX", "ENV_SHOULD_NOT_INDEX", "HIDE_SHELL_SECRET"):
                 self.assertNotIn(forbidden, snapshot)
             self.assertEqual(load_index(output).chunks, index.chunks)
             releases = repo / "releases.json"
-            record = {"build": "build-42", "revision": index.revision, "url": "https://example.test/release",
+            record = {"build": "build-42", "revision": REVISION, "url": "https://example.test/release",
                       "directories": ["//depot/Editor"], "steps": ["使用发布包里的入口"]}
             releases.write_text(json.dumps([record]), encoding="utf-8")
-            self.assertEqual(build_index(repo, "HEAD", output, releases).releases["build-42"].build, "build-42")
+            with_release = build_index(repo, output, releases)
+            self.assertEqual(with_release.releases["build-42"].revision, REVISION)
+            self.assertNotEqual(with_release.source_id, index.source_id)
             valid = output.read_bytes()
             releases.write_text(json.dumps([record, record]), encoding="utf-8")
             with self.assertRaises(ValueError):
-                build_index(repo, "HEAD", output, releases)
+                build_index(repo, output, releases)
             self.assertEqual(output.read_bytes(), valid)
             (repo / "FutureLib" / "broken.py").write_text("def (\n", encoding="utf-8")
-            git("add", "FutureLib/broken.py")
-            git("-c", "user.name=Test", "-c", "user.email=test@example.test", "-c", "commit.gpgsign=false",
-                "commit", "-qm", "broken")
             with self.assertRaises(SyntaxError):
-                build_index(repo, "HEAD", output)
+                build_index(repo, output)
             self.assertEqual(output.read_bytes(), valid)
 
-    def test_default_branch_is_indexed_when_the_checkout_has_moved(self):
-        with tempfile.TemporaryDirectory() as work, patch.dict("os.environ", {"GIT_CONFIG_COUNT": "0"}):
+    def test_identity_depends_on_indexed_content_and_not_git_metadata(self):
+        with tempfile.TemporaryDirectory() as work:
             repo = Path(work).resolve()
-
-            def git(*args):
-                process = subprocess.run(["git", *args], cwd=repo, capture_output=True)
-                self.assertEqual(process.returncode, 0, process.stderr.decode(errors="replace"))
-
-            git("init", "-b", "main", "--template=", "-q")
-            (repo / "Scripts").mkdir()
-            (repo / "Scripts" / "export.py").write_text("def write_rows(raw):\n    return raw\n", encoding="utf-8")
-            git("add", ".")
-            git("-c", "user.name=Test", "-c", "user.email=test@example.test", "-c", "commit.gpgsign=false",
-                "commit", "-qm", "main")
-            git("checkout", "-b", "feature", "-q")
-            (repo / "Scripts" / "export.py").unlink()
-            (repo / "feature_only.py").write_text("def feature():\n    return 0\n", encoding="utf-8")
-            git("add", "-A")
-            git("-c", "user.name=Test", "-c", "user.email=test@example.test", "-c", "commit.gpgsign=false",
-                "commit", "-qm", "feature")
-            git("update-ref", "refs/remotes/origin/main", "main")
-            git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+            (repo / "source.py").write_bytes(b"print('foo')\n")
+            removed = repo / "remove_later.py"
+            removed.write_bytes(b"print('bar')\n")
             output = repo / "active.json"
-            self.assertEqual(default_ref(repo), "origin/main")
-            index = build_index(repo, default_ref(repo), output)
-            paths = {chunk.path for chunk in index.chunks}
-            self.assertIn("Scripts/export.py", paths)
-            self.assertNotIn("feature_only.py", paths)
+            old = build_index(repo, output)
+            original = output.read_bytes()
+            (repo / ".git").mkdir()
+            (repo / ".git" / "secret.py").write_bytes(b"private = True\n")
+            (repo / "source.py").write_bytes(b"print('foo')\r\n")
+            same = build_index(repo, output)
+            self.assertEqual(same.source_id, old.source_id)
+            self.assertEqual(output.read_bytes(), original)
+            removed.unlink()
+            new = build_index(repo, output)
+            self.assertNotEqual(new.source_id, old.source_id)
+            self.assertEqual({chunk.path for chunk in new.chunks}, {"source.py"})
+            tampered = json.loads(output.read_bytes())
+            tampered["chunks"][0]["text"] = "print('changed')"
+            output.write_text(json.dumps(tampered), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "snapshot identity"):
+                load_index(output)
 
     def test_static_calls_cross_directories_and_skip_ambiguous_or_dynamic_names(self):
         direct = {
@@ -181,24 +168,21 @@ class IndexTests(unittest.TestCase):
             index = load_index(path)
         self.assertEqual(index.calls, ())
         self.assertEqual(index.callees, {})
+        self.assertEqual(index.legacy_revision, REVISION)
 
-    def test_sync_decision_publishes_only_a_different_commit(self):
-        other = "cd" * 20
-        self.assertEqual(sync_decision(REVISION, REVISION), "skip")
-        self.assertEqual(sync_decision(REVISION, "missing"), "publish")
-        self.assertEqual(sync_decision(REVISION, other), "publish")
-        with self.assertRaises(ValueError):
-            sync_decision(REVISION, "not-a-commit")
+    def test_missing_source_directory(self):
         self.assertIsNone(source_repo(r"C:\no\such\task-editor"))
 
-    def test_knowledge_archive_does_not_carry_the_diagnostic_snapshot(self):
+    def test_source_publication_is_separate_from_knowledge(self):
         script = Path("deploy/upload_knowledge.ps1").read_text(encoding="utf-8")
         pack = script.split("tar.exe", 1)[1].split("\n", 1)[0]
         self.assertIn("feishu_sources.json", pack)
-        self.assertNotIn("diagnostic", pack.lower())
-        self.assertIn("sync-decision", script)
-        self.assertIn("already matches this commit", script)
-        self.assertIn("was not changed", script)
+        self.assertNotIn("diagnostic", script.lower())
+        upload = Path("deploy/upload_diagnostics.ps1").read_text(encoding="utf-8")
+        self.assertIn("rag.diagnostic_index build --output", upload)
+        self.assertIn("if ($CheckOnly) { exit 0 }", upload)
+        apply = Path("deploy/apply_diagnostics.sh").read_text(encoding="utf-8")
+        self.assertIn('cmp -s -- "$source" "$active"', apply)
 
     def test_do_not_send_a_whole_source_file_even_when_it_matches(self):
         chunks = source_chunks("Datastruct/tiny.py", b"def run(): raise ValueError('example error string')\n")
@@ -457,6 +441,18 @@ class AnswerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("不能从源码推断", answer)
         self.assertNotIn("FromSourceOnly", answer)
         self.assertNotIn("//depot", answer)
+
+    async def test_workspace_source_does_not_claim_to_match_a_release(self):
+        release = Release("TE-7", "cd" * 20, "https://example.test/r", ("//depot/Editor",), ())
+        chunks = tuple(source_chunks("Datastruct/schema.py", b"def run():\n    return 1\n"))
+        index = Index("ef" * 32, chunks, (release,), from_workspace=True)
+        service = diagnostics.Diagnostics(index)
+        answer = await service.answer("要同步哪些目录？构建号：TE-7",
+                                      intent=DiagnosticIntent("release", "TE-7", True))
+        self.assertIn("当前源码库来自工作目录", answer)
+        self.assertIn("不能据此确认该构建的源码", answer)
+        self.assertIn("//depot/Editor", answer)
+        self.assertIn("目录快照", diagnostics._references(index, list(chunks)))
 
 
 class ConversationTests(unittest.TestCase):

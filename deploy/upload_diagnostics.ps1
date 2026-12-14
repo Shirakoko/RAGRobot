@@ -9,6 +9,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 $stage = $null
+$temporarySnapshot = $null
 $sshOptions = @('-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=20')
 if ($BatchMode) { $sshOptions += @('-o', 'BatchMode=yes') }
 
@@ -17,15 +18,21 @@ try {
     if (-not $Rollback) {
         if ($Snapshot) {
             if (-not (Test-Path -LiteralPath $Snapshot -PathType Leaf)) { throw 'Diagnostic snapshot was not found.' }
-            $snapshot = $Snapshot
-        } else {
-            $snapshot = Join-Path $repo 'local_state\diagnostics\active.json'
+            $Snapshot = (Resolve-Path -LiteralPath $Snapshot).Path
         }
         $python = Join-Path $repo '.venv\Scripts\python.exe'
         Push-Location -LiteralPath $repo
         try {
-            & $python -B -m rag.diagnostic_index check --input $snapshot
-            if ($LASTEXITCODE -ne 0) { throw 'Invalid local snapshot. Nothing was uploaded.' }
+            if ($Snapshot) {
+                & $python -B -m rag.diagnostic_index check --input $Snapshot
+                if ($LASTEXITCODE -ne 0) { throw 'Invalid local snapshot. Nothing was uploaded.' }
+            } else {
+                $temporarySnapshot = Join-Path ([IO.Path]::GetTempPath()) "rag-diagnostic-$([guid]::NewGuid().ToString('N')).json"
+                Write-Host 'Scanning the task editor source directory as it is now...'
+                & $python -B -m rag.diagnostic_index build --output $temporarySnapshot
+                if ($LASTEXITCODE -ne 0) { throw 'Cannot index the source directory. Nothing was uploaded.' }
+                $Snapshot = $temporarySnapshot
+            }
         } finally {
             Pop-Location
         }
@@ -49,12 +56,12 @@ try {
     $arguments = 'rollback'
     if (-not $Rollback) {
         $id = [guid]::NewGuid().ToString('N')
-        $digest = (Get-FileHash -LiteralPath $snapshot -Algorithm SHA256).Hash.ToLowerInvariant()
+        $digest = (Get-FileHash -LiteralPath $Snapshot -Algorithm SHA256).Hash.ToLowerInvariant()
         $remoteStage = "/opt/sptaskrobot/.diagnostic-upload-$id"
         & ssh.exe @sshOptions $Server "umask 077 && mkdir -m 700 -- '$remoteStage'"
         if ($LASTEXITCODE -ne 0) { throw 'Could not create a private staging directory.' }
         $stage = $remoteStage
-        & scp.exe @sshOptions $snapshot "${Server}:$stage/snapshot.json"
+        & scp.exe @sshOptions $Snapshot "${Server}:$stage/snapshot.json"
         if ($LASTEXITCODE -ne 0) { throw 'Upload failed. The live snapshot was not changed.' }
         $arguments = "publish '$id' '$digest'"
     }
@@ -69,6 +76,9 @@ try {
     [Console]::Error.WriteLine($_.Exception.Message)
     exit 1
 } finally {
+    if ($temporarySnapshot -and (Test-Path -LiteralPath $temporarySnapshot -PathType Leaf)) {
+        Remove-Item -LiteralPath $temporarySnapshot -ErrorAction SilentlyContinue
+    }
     if ($stage) {
         # Only clean this invocation's confirmed UUID staging directory.
         & ssh.exe @sshOptions $Server "if test -d '$stage' && ! test -L '$stage'; then rm -f -- '$stage/snapshot.json'; rmdir -- '$stage'; fi"

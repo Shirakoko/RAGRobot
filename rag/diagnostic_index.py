@@ -1,4 +1,4 @@
-"""Build and read the private, Git-pinned TaskEditorDataTools diagnostic index."""
+"""Build and read the private TaskEditorDataTools source-directory index."""
 
 from __future__ import annotations
 
@@ -6,12 +6,13 @@ import argparse
 import ast
 from collections import defaultdict
 from dataclasses import dataclass, asdict
+from hashlib import sha256
 from io import BytesIO
 import json
 import os
 from pathlib import Path
 import re
-import subprocess
+import stat
 import tempfile
 import tokenize
 from urllib.parse import urlsplit
@@ -23,16 +24,16 @@ MAX_BLOB = 8 * 1024 * 1024
 MAX_SNAPSHOT = 32 * 1024 * 1024
 MAX_CHUNK = 1200
 REVISION = re.compile(r"(?:[a-f0-9]{40}|[a-f0-9]{64})")
+SNAPSHOT_ID = re.compile(r"[a-f0-9]{64}")
 BUILD_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
-_PY_FILE = re.compile(r"(?:[A-Za-z_][\w.-]*/)*[A-Za-z_][\w.-]*\.py\Z", re.IGNORECASE | re.ASCII)
-_SKIPPED_DIR = re.compile(
-    r"(?:^|/)(?:tests?|testing|__pycache__|\.venv|venv|build|dist|site-packages|\.eggs|htmlcov|\.tox)(?:/|$)",
-    re.IGNORECASE,
-)
-_SKIPPED_FILE = re.compile(r"(?:^|/)(?:test_.+\.py|.+_test\.py|conftest\.py|setup\.py)\Z", re.IGNORECASE)
-_EGG = re.compile(r"\.egg-info(?:/|$)", re.IGNORECASE)
-_CONFIG = re.compile(r"(?:^|/)(?:_?(?:config|settings|credentials?|secrets?)[_\w]*)(?:/|\.py$)", re.I)
-_SYMBOL = re.compile(r"[\w.]{1,160}\Z", re.ASCII)
+_PATH_PART = re.compile(r"[\w][\w .-]*\Z")
+_PYTHON_SUFFIXES = {".py", ".pyi", ".pyw", ".spec"}
+_SOURCE_SUFFIXES = _PYTHON_SUFFIXES | {".bat", ".cmd", ".ps1", ".sh"}
+_SKIPPED_DIRS = {"__pycache__", "venv", "build", "dist", "site-packages", "htmlcov", "node_modules"}
+_CONFIG = re.compile(r"^_?(?:config|settings|credentials?|secrets?)[\w .-]*\Z", re.I)
+_SYMBOL = re.compile(r"[\w.]{1,160}\Z")
+_KEY_START = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----", re.I)
+_KEY_END = re.compile(r"-----END [A-Z ]*PRIVATE KEY-----", re.I)
 _SENSITIVE = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:sk-[\w-]{16,}|gh[opusr]_[A-Za-z0-9]{20,})"
     r"|\b[\w-]*(?:api[_-]?key|password|secret|access[_-]?token|credential)[\w-]*[\x22\x27]?\s*[:=]\s*[\x22\x27][^\x22\x27\r\n]{4,}[\x22\x27]"
@@ -43,17 +44,20 @@ _CREDENTIAL_NAME = re.compile(r"api[_-]?key|password|secret|access[_-]?token|cre
 _WORDS = re.compile(r"[A-Za-z_][A-Za-z_0-9]+")
 
 
+def _source_dir(name: str) -> bool:
+    folded = name.casefold()
+    return bool(_PATH_PART.fullmatch(name) and folded not in _SKIPPED_DIRS
+                and not folded.endswith(".egg-info") and not _CONFIG.search(name))
+
+
 def allowed_source(path: str) -> bool:
-    """Git-tracked runtime and tool scripts, including directories added later."""
-    normalized = path.replace("\\", "/")
-    return bool(
-        _PY_FILE.fullmatch(normalized)
-        and ".." not in normalized.split("/")
-        and not _CONFIG.search(normalized)
-        and not _SKIPPED_DIR.search(normalized)
-        and not _SKIPPED_FILE.search(normalized)
-        and not _EGG.search(normalized)
-    )
+    """Accept source scripts, not repository metadata, settings or build outputs."""
+    parts = path.split("/")
+    name = parts[-1]
+    suffix = Path(name).suffix.casefold()
+    return bool(len(path) <= 512 and suffix in _SOURCE_SUFFIXES and _PATH_PART.fullmatch(name)
+                and all(_source_dir(part) for part in parts[:-1])
+                and not _CONFIG.fullmatch(name[:-len(suffix)]))
 
 
 def source_repo(env_value: str | None = None) -> Path | None:
@@ -65,18 +69,6 @@ def source_repo(env_value: str | None = None) -> Path | None:
         raw = env_value
     path = Path(raw.strip()) if raw.strip() else DEFAULT_REPO
     return path if path.is_dir() else None
-
-
-def sync_decision(local_revision: str, remote_revision: str) -> str:
-    """Skip an upload when the live snapshot is already this commit."""
-    remote = remote_revision.strip().lower()
-    if not REVISION.fullmatch(local_revision):
-        raise ValueError("invalid local revision")
-    if remote == local_revision:
-        return "skip"
-    if remote == "missing" or REVISION.fullmatch(remote):
-        return "publish"
-    raise ValueError("unreadable remote revision")
 
 
 def words(text: str) -> set[str]:
@@ -127,9 +119,10 @@ class Release:
 
 
 class Index:
-    def __init__(self, revision: str, chunks: tuple[Chunk, ...], releases: tuple[Release, ...],
-                 calls: tuple[Call, ...] = ()):
-        self.revision = revision
+    def __init__(self, source_id: str, chunks: tuple[Chunk, ...], releases: tuple[Release, ...],
+                 calls: tuple[Call, ...] = (), *, from_workspace: bool = False):
+        self.source_id = source_id
+        self.legacy_revision = None if from_workspace else source_id
         self.chunks = chunks
         self.calls = calls
         self.releases = {item.build.casefold(): item for item in releases}
@@ -182,7 +175,7 @@ def _chunk(raw: dict) -> Chunk:
     if (not isinstance(chunk.path, str) or not allowed_source(chunk.path)
             or any(type(n) is not int for n in (chunk.start, chunk.end, chunk.file_lines))
             or not 0 < chunk.start <= chunk.end <= chunk.file_lines <= MAX_BLOB
-            or not isinstance(chunk.symbol, str) or not re.fullmatch(r"[\w.]{0,160}", chunk.symbol, re.ASCII)
+            or not isinstance(chunk.symbol, str) or (chunk.symbol and not _SYMBOL.fullmatch(chunk.symbol))
             or not isinstance(chunk.text, str) or not 0 < len(chunk.text) <= MAX_CHUNK
             or len(chunk.text.split("\n")) != chunk.end - chunk.start + 1
             or _SENSITIVE.search(chunk.text)):
@@ -201,7 +194,14 @@ def _read_json(path: Path) -> object:
 _SCHEMA_FIELDS = {
     1: {"schema", "revision", "chunks", "releases"},
     2: {"schema", "revision", "chunks", "releases", "calls"},
+    3: {"schema", "snapshot_id", "chunks", "releases", "calls"},
 }
+
+
+def _snapshot_id(payload: dict) -> str:
+    data = {key: value for key, value in payload.items() if key != "snapshot_id"}
+    encoded = json.dumps(data, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return sha256(encoded).hexdigest()
 
 
 def _call(raw: dict, symbols: dict[str, set[str]]) -> Call:
@@ -220,10 +220,14 @@ def _call(raw: dict, symbols: dict[str, set[str]]) -> Call:
 def load_index(path: Path) -> Index:
     raw = _read_json(path)
     schema = raw.get("schema") if isinstance(raw, dict) else None
-    if (not isinstance(raw, dict) or schema not in _SCHEMA_FIELDS or set(raw) != _SCHEMA_FIELDS[schema]
-            or not isinstance(raw["revision"], str) or not REVISION.fullmatch(raw["revision"])
+    if (type(schema) is not int or schema not in _SCHEMA_FIELDS or set(raw) != _SCHEMA_FIELDS[schema]
             or not isinstance(raw["chunks"], list) or not raw["chunks"]):
         raise ValueError("unsupported or empty diagnostic snapshot")
+    from_workspace = schema == 3
+    source_id = raw["snapshot_id" if from_workspace else "revision"]
+    if (not isinstance(source_id, str) or not (SNAPSHOT_ID if from_workspace else REVISION).fullmatch(source_id)
+            or (from_workspace and source_id != _snapshot_id(raw))):
+        raise ValueError("invalid diagnostic snapshot identity")
     chunks = tuple(_chunk(item) for item in raw["chunks"])
     sizes: dict[str, int] = {}
     end_by_path: dict[str, int] = {}
@@ -235,15 +239,11 @@ def load_index(path: Path) -> Index:
         if item.symbol:
             symbols[item.path].add(item.symbol)
     calls = ()
-    if schema == 2:
+    if schema >= 2:
         if not isinstance(raw["calls"], list):
             raise ValueError("invalid call list")
         calls = tuple(_call(item, symbols) for item in raw["calls"])
-    return Index(raw["revision"], chunks, _releases(raw["releases"]), calls)
-
-
-def _git(repo: Path, *args: str) -> bytes:
-    return subprocess.check_output(["git", "-C", str(repo), *args], stderr=subprocess.PIPE)
+    return Index(source_id, chunks, _releases(raw["releases"]), calls, from_workspace=from_workspace)
 
 
 def _symbols(tree: ast.Module, count: int) -> list[str]:
@@ -295,12 +295,33 @@ def _source_text(data: bytes) -> str:
     return data.decode(encoding).replace("\r\n", "\n").replace("\r", "\n")
 
 
+def _script_text(data: bytes) -> str:
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text = data.decode("utf-16")
+    else:
+        try:
+            text = data.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            text = data.decode("gb18030")
+    if "\0" in text:
+        raise ValueError("script contains binary data")
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def source_chunks(path: str, data: bytes) -> list[Chunk]:
-    text = _source_text(data)
+    is_python = Path(path).suffix.casefold() in _PYTHON_SUFFIXES
+    text = _source_text(data) if is_python else _script_text(data)
     lines = text.removesuffix("\n").split("\n")
-    tree = ast.parse(text, filename=path)
-    names = _symbols(tree, len(lines))
-    blocked = {i for i, line in enumerate(lines, 1) if _SENSITIVE.search(line)} | _credential_lines(tree)
+    tree = ast.parse(text, filename=path) if is_python else None
+    names = _symbols(tree, len(lines)) if tree is not None else [""] * len(lines)
+    blocked = _credential_lines(tree) if tree is not None else set()
+    key_block = False
+    for i, line in enumerate(lines, 1):
+        key_block = key_block or bool(_KEY_START.search(line))
+        if key_block or _SENSITIVE.search(line) or (not is_python and _CREDENTIAL_NAME.search(line)):
+            blocked.add(i)
+        if _KEY_END.search(line):
+            key_block = False
     result = []
     pos = 0
     while pos < len(lines):
@@ -544,7 +565,7 @@ def extract_calls(files: list[tuple[str, bytes]]) -> tuple[Call, ...]:
     definitions: dict[str, dict[str, tuple]] = {}
     methods: dict[str, dict[tuple[str, str], str]] = {}
     for path, data in files:
-        if not allowed_source(path):
+        if not allowed_source(path) or Path(path).suffix.casefold() not in _PYTHON_SUFFIXES:
             continue
         tree = ast.parse(_source_text(data), filename=path)
         definitions[path], methods[path], _classes = _definitions(tree, path)
@@ -568,35 +589,45 @@ def extract_calls(files: list[tuple[str, bytes]]) -> tuple[Call, ...]:
     return tuple(edges)
 
 
-def default_ref(repo: Path) -> str:
-    """The repository's default branch, or HEAD when no origin default is recorded."""
-    try:
-        ref = _git(repo, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD").decode().strip()
-    except subprocess.CalledProcessError:
-        return "HEAD"
-    prefix = "refs/remotes/"
-    return ref[len(prefix):] if ref.startswith(prefix) else "HEAD"
+def _reparse_point(info: os.stat_result) -> bool:
+    return bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
 
-def build_index(repo: Path, ref: str, output: Path, release_file: Path | None = None) -> Index:
-    revision = _git(repo, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}").decode("ascii").strip()
-    if not REVISION.fullmatch(revision):
-        raise ValueError("could not resolve a Git commit")
+def _walk_error(exc: OSError) -> None:
+    raise exc
+
+
+def _regular_entry(path: Path, mode_test) -> bool:
+    info = path.lstat()
+    return mode_test(info.st_mode) and not _reparse_point(info)
+
+
+def _source_files(repo: Path):
+    """Walk the live directory without following symlinks or Windows junctions."""
+    root = repo.resolve(strict=True)
+    for directory, dirs, files in os.walk(root, onerror=_walk_error, followlinks=False):
+        folder = Path(directory)
+        dirs[:] = [name for name in sorted(dirs)
+                   if _source_dir(name) and _regular_entry(folder / name, stat.S_ISDIR)]
+        for name in sorted(files):
+            full_path = folder / name
+            path = full_path.relative_to(root).as_posix()
+            if not allowed_source(path):
+                continue
+            if not _regular_entry(full_path, stat.S_ISREG):
+                continue
+            with full_path.open("rb") as stream:
+                data = stream.read(MAX_BLOB + 1)
+            if len(data) > MAX_BLOB:
+                raise ValueError("source file too large")
+            yield path, data
+
+
+def build_index(repo: Path, output: Path, release_file: Path | None = None) -> Index:
     releases = _releases(_read_json(release_file)) if release_file is not None else ()
     chunks = []
-    files: list[tuple[str, bytes]] = []
-    for row in _git(repo, "ls-tree", "-r", "-z", revision).split(b"\0"):
-        if not row:
-            continue
-        header, name = row.split(b"\t", 1)
-        mode, kind, oid = header.decode("ascii").split()
-        path = name.decode("utf-8", errors="replace")
-        if not allowed_source(path) or kind != "blob" or mode not in {"100644", "100755"}:
-            continue
-        data = _git(repo, "cat-file", "blob", oid)
-        if len(data) > MAX_BLOB:
-            raise ValueError("allowlisted Git blob too large")
-        files.append((path, data))
+    files = list(_source_files(repo))
+    for path, data in files:
         chunks.extend(source_chunks(path, data))
     symbols: dict[str, set[str]] = defaultdict(set)
     for chunk in chunks:
@@ -604,13 +635,14 @@ def build_index(repo: Path, ref: str, output: Path, release_file: Path | None = 
             symbols[chunk.path].add(chunk.symbol)
     calls = tuple(edge for edge in extract_calls(files)
                   if edge.caller in symbols[edge.caller_path] and edge.callee in symbols[edge.callee_path])
-    payload = {"schema": 2, "revision": revision, "chunks": [asdict(c) for c in chunks],
+    payload = {"schema": 3, "chunks": [asdict(c) for c in chunks],
                "calls": [asdict(edge) for edge in calls],
                "releases": [asdict(item) for item in releases]}
+    payload["snapshot_id"] = _snapshot_id(payload)
     output.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     staged_path = None
     try:
-        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=output.parent, delete=False) as staged:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", newline="\n", dir=output.parent, delete=False) as staged:
             staged_path = Path(staged.name)
             json.dump(payload, staged, ensure_ascii=False, separators=(",", ":"))
         result = load_index(staged_path)
@@ -625,17 +657,11 @@ def main() -> int:
     cli = argparse.ArgumentParser(description=__doc__)
     commands = cli.add_subparsers(dest="command", required=True)
     build = commands.add_parser("build")
-    build.add_argument("--repo", required=True, type=Path)
-    build.add_argument("--rev", default="", help="default: the repository's default branch")
+    build.add_argument("--repo", type=Path, help="source directory; defaults to TASK_EDITOR_REPO or the standard location")
     build.add_argument("--releases", type=Path)
     build.add_argument("--output", type=Path, default=DEFAULT_PATH)
     check = commands.add_parser("check")
     check.add_argument("--input", type=Path, default=DEFAULT_PATH)
-    show = commands.add_parser("revision")
-    show.add_argument("--input", type=Path, default=DEFAULT_PATH)
-    decide = commands.add_parser("sync-decision")
-    decide.add_argument("--local", required=True, type=Path)
-    decide.add_argument("--remote-revision", required=True)
     commands.add_parser("locate-repo")
     args = cli.parse_args()
     try:
@@ -645,19 +671,21 @@ def main() -> int:
                 cli.exit(1, "Task editor source repo was not found.\n")
             print(repo)
             return 0
-        if args.command == "sync-decision":
-            print(sync_decision(load_index(args.local).revision, args.remote_revision))
-            return 0
-        if args.command == "revision":
-            print(load_index(args.input).revision)
-            return 0
         if args.command == "build":
-            index = build_index(args.repo, args.rev or default_ref(args.repo), args.output, args.releases)
+            repo = args.repo if args.repo is not None else source_repo()
+            if repo is None or not repo.is_dir():
+                cli.exit(1, "Task editor source directory was not found. Set TASK_EDITOR_REPO or pass --repo.\n")
+            index = build_index(repo, args.output, args.releases)
         else:
             index = load_index(args.input)
-    except (OSError, ValueError, subprocess.CalledProcessError, SyntaxError, RecursionError) as exc:
+    except SyntaxError as exc:
+        if exc.filename and allowed_source(exc.filename):
+            cli.exit(1, f"Diagnostic snapshot {args.command} failed: invalid Python syntax in "
+                     f"{exc.filename}:{exc.lineno or 1}.\n")
+        cli.exit(1, f"Diagnostic snapshot {args.command} failed (SyntaxError).\n")
+    except (OSError, ValueError, RecursionError) as exc:
         cli.exit(1, f"Diagnostic snapshot {args.command} failed ({type(exc).__name__}).\n")
-    print(f"Diagnostic snapshot {index.revision[:12]}: {len(index.chunks)} chunks, "
+    print(f"Diagnostic snapshot {index.source_id[:12]}: {len(index.chunks)} chunks, "
           f"{len(index.calls)} calls, {len(index.releases)} releases.")
     return 0
 

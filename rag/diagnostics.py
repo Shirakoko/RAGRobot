@@ -275,7 +275,7 @@ def _score(index: Index, trace: Trace, i: int, terms: set[str], literals: set[st
 
 
 def _record(i: int, index: Index, chunk: Chunk) -> dict:
-    return {"id": i, "revision": index.revision, "path": chunk.path, "function": chunk.symbol,
+    return {"id": i, "source_id": index.source_id, "path": chunk.path, "function": chunk.symbol,
             "line": chunk.start, "code": chunk.text}
 
 
@@ -333,7 +333,8 @@ def evidence_for(index: Index, trace: Trace) -> list[Chunk]:
 
 
 def _references(index: Index, selected: list[Chunk]) -> str:
-    return "源码依据（提交 `" + index.revision[:12] + "`）：\n" + "\n".join(
+    label = "旧提交快照" if index.legacy_revision else "目录快照"
+    return f"源码依据（{label} `{index.source_id[:12]}`）：\n" + "\n".join(
         f"- [{i}] `{item.location}` `{item.symbol or '模块'}`" for i, item in enumerate(selected, 1))
 
 
@@ -381,8 +382,11 @@ def _release_reply(index: Index, build: str, release: Release | None) -> str:
             return f"现场版本未确认。需要先确认构建号，才能核对发布记录。{_ASK_BUILD}"
         return f"没有查到构建 `{build}` 的已核实发布记录，不能确定要拉哪些目录。能发一下该构建的发布说明链接吗？"
     lines = [f"构建号：`{release.build}`（发布提交 `{release.revision[:12]}`）。"]
-    if release.revision != index.revision:
-        lines.append(f"该构建的发布提交与当前索引 `{index.revision[:12]}` 不一致。"
+    if not index.legacy_revision:
+        lines.append("当前源码库来自工作目录，不能据此确认该构建的源码。"
+                     "升级步骤和同步目录只采用已核实的发布记录，不能从源码推断。")
+    elif release.revision != index.legacy_revision:
+        lines.append(f"该构建的发布提交与当前索引 `{index.legacy_revision[:12]}` 不一致。"
                      "升级步骤和同步目录只采用已核实的发布记录，不能从源码推断。")
     if release.directories:
         lines.append("发布记录列出的同步目录：\n" + "\n".join(f"- `{d}`" for d in release.directories))
@@ -396,12 +400,15 @@ def _release_reply(index: Index, build: str, release: Release | None) -> str:
 
 
 def _version_note(index: Index, build: str, release: Release | None) -> str:
-    if release and release.revision == index.revision:
+    if release and not index.legacy_revision:
+        return (f"构建号：`{release.build}`。当前源码库来自工作目录，不能确认与该发布包一致。"
+                f"请先核对 [发布说明]({release.url}) 中对应的启动位置。")
+    if release and release.revision == index.legacy_revision:
         return (f"构建号：`{release.build}`。发布记录指向当前索引中的提交；请确认实际启动的是该发布包的 exe。\n"
                 f"[发布说明]({release.url})")
     if release:
         return (f"构建号：`{release.build}`。它的发布提交 `{release.revision[:12]}` 与当前索引 "
-                f"`{index.revision[:12]}` 不一致，不能据此判断该构建的行为。"
+                f"`{index.source_id[:12]}` 不一致，不能据此判断该构建的行为。"
                 f"请先核对 [发布说明]({release.url}) 中对应的启动位置。")
     if build:
         return f"构建号：`{build}`。还没查到它对应的源码提交，能发一下该构建的发布说明链接吗？"
@@ -491,5 +498,5 @@ class Diagnostics:
                 parts.append(advice)
             return "\n\n".join(parts)
         finally:
-            revision = self.index.revision[:12] if self.index else "-"
-            _LOG.info(f"任务编辑器诊断 | result={outcome} rev={revision} duration_ms={int((monotonic() - start) * 1000)}")
+            source = self.index.source_id[:12] if self.index else "-"
+            _LOG.info(f"任务编辑器诊断 | result={outcome} source={source} duration_ms={int((monotonic() - start) * 1000)}")

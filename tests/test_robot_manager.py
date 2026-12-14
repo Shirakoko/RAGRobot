@@ -22,7 +22,7 @@ class CommandTests(unittest.TestCase):
 
     def test_remote_commands_route_to_deploy_scripts(self):
         receipt = Path("work dir") / "receipt"
-        for action in ("start", "stop", "status", "takeover", "code", "publish"):
+        for action in ("start", "stop", "status", "takeover", "code", "publish", "publish_diagnostics"):
             with self.subTest(action=action):
                 cmd = manager.job_command(action, "test@192.0.2.1", receipt)
                 self.assertIn("-NonInteractive", cmd)
@@ -35,6 +35,9 @@ class CommandTests(unittest.TestCase):
                     self.assertEqual("-TakeOver" in args, action == "takeover")
                 elif action == "code":
                     self.assertEqual(Path(args[0]).name, "upload_python.ps1")
+                elif action == "publish_diagnostics":
+                    self.assertEqual(Path(args[0]).name, "upload_diagnostics.ps1")
+                    self.assertEqual(args[1:], ["-Server", "test@192.0.2.1", "-BatchMode"])
                 else:
                     self.assertEqual(Path(args[0]).name, "upload_knowledge.ps1")
                     self.assertIn("-NoSaveServer", cmd)
@@ -47,6 +50,17 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(build[0], str(manager.LOCAL_PYTHON))
         self.assertEqual(Path(build[-1]).name, "build_knowledge.py")
         self.assertNotIn("-Server", build)
+
+    @patch("builtins.print")
+    @patch("builtins.input")
+    @patch.object(manager.subprocess, "call", return_value=0)
+    def test_diagnostics_publish_supports_ssh_password_terminal(self, run, _input, _print):
+        self.assertEqual(manager.terminal_main("publish_diagnostics", "192.0.2.1", "receipt"), 0)
+        command = run.call_args.args[0]
+        self.assertEqual(Path(command[command.index("-File") + 1]).name, "upload_diagnostics.ps1")
+        self.assertEqual(command[-2:], ["-Server", "ubuntu@192.0.2.1"])
+        self.assertNotIn("-BatchMode", command)
+        self.assertNotIn("-NonInteractive", command)
 
     def test_service_receipt_requires_loaded_unit(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -100,6 +114,25 @@ class PanelFlowTests(unittest.TestCase):
         manager.RobotManager.on_target_changed(panel)
         panel.show_takeover.assert_called_once_with(False)
         panel.status.set.assert_called_once_with("未查询")
+
+    def test_diagnostics_publish_starts_even_if_knowledge_build_failed(self):
+        panel = Mock(busy=False, last_build="failed")
+        panel.server.get.return_value = "192.0.2.1"
+        panel.password_mode.get.return_value = False
+        with patch.object(manager.LOCAL_PYTHON.__class__, "is_file", return_value=True), \
+                patch.object(manager.threading, "Thread") as thread:
+            manager.RobotManager.start_job(panel, "publish_diagnostics")
+        panel.set_busy.assert_called_once_with(True)
+        panel.status.set.assert_called_once_with("待确认")
+        self.assertEqual(thread.call_args.kwargs["args"], ("publish_diagnostics", "ubuntu@192.0.2.1", False))
+        thread.return_value.start.assert_called_once_with()
+
+    def test_diagnostics_publish_does_not_report_robot_started_or_knowledge_published(self):
+        panel = Mock()
+        manager.RobotManager.finish_job(panel, "publish_diagnostics", manager.JobResult(0), False)
+        panel.status.set.assert_called_once_with("未确认 · 请刷新状态")
+        panel.build_status.set.assert_not_called()
+        panel.show_notice.assert_called_once_with("发布源码索引到云端：完成")
 
 
 if __name__ == "__main__":
