@@ -9,7 +9,6 @@ import re
 ADD = "add"
 REMOVE = "remove"
 COMMANDS = {ADD: "帮我加白名单", REMOVE: "帮我去除白名单"}
-_LEGACY_MARKER = "白名单凭据："  # Keep previously issued footers out of RAG quotes.
 RULE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,95}")
 OPEN_ID = re.compile(r"ou_[A-Za-z0-9_-]+")
 CHAT_ID = re.compile(r"oc_[A-Za-z0-9_-]+")
@@ -43,10 +42,6 @@ def command_action(text: str) -> str | None:
     if "白名单" not in text or add == remove:
         return None
     return ADD if add else REMOVE
-
-
-def without_credentials(text: str) -> str:
-    return "\n".join(line for line in text.splitlines() if not line.strip().startswith(_LEGACY_MARKER))
 
 
 def requested_rule(text: str) -> str:

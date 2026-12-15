@@ -123,7 +123,7 @@ def _message_items_text(items: list) -> str:
     parts = []
     for item in items:
         body = item.body.content if item.body else ""
-        text = check_whitelist.without_credentials(_text_from_content(body))
+        text = _text_from_content(body)
         if text and text not in parts:
             parts.append(text)
     return "\n\n".join(parts)
@@ -268,7 +268,7 @@ def do_p2_im_message_receive_v1(data: lark.im.v1.P2ImMessageReceiveV1, retriever
 
         diagnostic_args = {"diagnostics": diagnostics} if diagnostics is not None else {}
 
-        user_text = check_whitelist.without_credentials(_MENTION_PLACEHOLDER.sub("", raw_text)).strip()
+        user_text = _MENTION_PLACEHOLDER.sub("", raw_text).strip()
         direct_parent = getattr(message, "parent_id", None)
         inspect_parent = bool(direct_parent and (raw_text.strip() or media.keys))
         if kind != "text" and not (media.keys or inspect_parent):

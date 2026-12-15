@@ -19,7 +19,7 @@ _FRAME = re.compile(
 _FILE_NAME = re.compile(rf"\w[\w .-]*{_SUFFIX}", re.I)
 _ERROR_KIND = r"(?:[A-Za-z_]\w{0,55})?(?:Error|Exception)|error|fatal|错误|报错|异常"
 _ERROR = rf"(?:[A-Za-z_]\w*\.)*(?P<kind>{_ERROR_KIND})[ \t]*:[ \t]*(?P<message>[^\r\n]{{0,320}})"
-_EXCEPTION = re.compile(rf"(?m)^[ \t]*(?:(?:{TITLE}|任务编辑器诊断) · )?{_ERROR}")
+_EXCEPTION = re.compile(rf"(?m)^[ \t]*(?:{TITLE} · )?{_ERROR}")
 _INLINE_EXCEPTION = re.compile(rf"[ \t,;|]+{_ERROR}")
 _TRACEBACK = re.compile(rf"\bTraceback\s*\(\s*most\s+recent\s+call\s+last\s*\)\s*:|{TITLE} · ", re.I)
 

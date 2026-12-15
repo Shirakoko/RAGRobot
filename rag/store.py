@@ -63,7 +63,6 @@ class SnapshotStore:
         except FileNotFoundError:
             return None
         try:
-            raw.pop("version", None)
             raw["sources"] = {key: SourceState(**value) for key, value in raw["sources"].items()}
             snapshot = Snapshot(**raw)
             if not COLLECTION.fullmatch(snapshot.collection) or any(

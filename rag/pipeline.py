@@ -73,7 +73,7 @@ async def _image_claims(question: str, query: str, retriever: GroundedRetriever)
                                     assets=retriever.image_assets)
 
 
-async def rag_answer(user_message: str, history: list[dict], retriever: GroundedRetriever, *, intent: KnowledgeIntent,
+async def rag_answer(user_message: str, retriever: GroundedRetriever, *, intent: KnowledgeIntent,
                      quoted: str = "",
                      document_images: bool = False, search_query: str = "") -> str:
     images_enabled = document_images and retriever.images is not None and retriever.image_assets is not None
@@ -86,7 +86,7 @@ async def rag_answer(user_message: str, history: list[dict], retriever: Grounded
 
     try:
         result = await answer_grounded(
-            user_message, history, retriever, quoted=quoted, get_llm=get_llm, intent=intent,
+            user_message, retriever, quoted=quoted, get_llm=get_llm, intent=intent,
             search_query=search_query,
             start_image_search=start_image_search if images_enabled and intent.action is None else None,
         )

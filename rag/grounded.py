@@ -193,12 +193,10 @@ def _whole_rule(key: str, docs: list[Document], mode: str) -> tuple[str, str] | 
     return None
 
 
-async def answer_grounded(question: str, history: list[dict], retriever: GroundedRetriever, *, quoted: str,
+async def answer_grounded(question: str, retriever: GroundedRetriever, *, quoted: str,
                           get_llm, intent: KnowledgeIntent, search_query: str = "",
                           start_image_search=None) -> Answer:
-    # References may identify a rule, side or ActionID; no previous reply becomes evidence.
-    clues = [quoted] if quoted.strip() else []
-    clues.extend(turn["content"] for turn in reversed(history[-6:]) if turn["role"] == "user")
+    # A quote may identify a rule, side or ActionID. It is not evidence.
     if intent.action is not None:
         return _table_result(retriever.table.answer(intent.action))
     search_context = search_query.strip() if search_query.strip() != question.strip() else ""
@@ -208,12 +206,9 @@ async def answer_grounded(question: str, history: list[dict], retriever: Grounde
     reported = _reported_rules(question, retriever.rules) or _reported_rules(quoted, retriever.rules)
     if not keys and case:
         keys = reported
-        if not keys and not (_ALERT_TITLE.search(question) or _ALERT_TITLE.search(quoted)):
-            # An explicit reply changes the referent. An older topic must not
-            # fill in the rule missing from a newly quoted alert.
-            for clue in ([quoted] if quoted.strip() else clues):
-                if keys := _rule_keys(clue, retriever.rules):
-                    break
+        if (not keys and quoted.strip()
+                and not (_ALERT_TITLE.search(question) or _ALERT_TITLE.search(quoted))):
+            keys = _rule_keys(quoted, retriever.rules)
         # Do not invent a rule from a task title or pick one arbitrarily from a multi-rule alert.
         if not keys:
             return Answer(ASK_ALERT, "clarify")

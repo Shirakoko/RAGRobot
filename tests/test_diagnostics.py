@@ -260,7 +260,7 @@ class AnswerTests(unittest.IsolatedAsyncioTestCase):
         service = diagnostics.Diagnostics(fixture())
         seen = {}
 
-        async def docs(question, history, retriever, **kwargs):
+        async def docs(question, retriever, **kwargs):
             seen["question"] = question
             seen["images"] = kwargs.get("document_images", False)
             return "先核对输入格式。\n\n来源：[手册](https://example.feishu.cn/docx/Guide)"
@@ -289,7 +289,7 @@ class AnswerTests(unittest.IsolatedAsyncioTestCase):
         )
         seen = {}
 
-        async def docs(question, history, retriever, **kwargs):
+        async def docs(question, retriever, **kwargs):
             seen["question"] = question
             return "把该格改成数字。\n\n来源：[手册](https://example.feishu.cn/docx/Guide)"
 

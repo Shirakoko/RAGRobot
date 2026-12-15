@@ -27,16 +27,10 @@ class Journal:
                     attempted INTEGER NOT NULL DEFAULT 0, hold INTEGER NOT NULL DEFAULT 0,
                     target_rule TEXT, task TEXT, owner TEXT, outcome TEXT, details TEXT,
                     reply_to TEXT, reply_text TEXT, replied INTEGER NOT NULL DEFAULT 0,
-                    received_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, completed_at TEXT
+                    received_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, completed_at TEXT,
+                    selected_rules TEXT, rule_results TEXT NOT NULL DEFAULT '[]'
                 )
             """)
-            columns = {column["name"] for column in db.execute("PRAGMA table_info(commands)")}
-            if "action" not in columns:
-                db.execute("ALTER TABLE commands ADD COLUMN action TEXT NOT NULL DEFAULT 'add'")
-            if "selected_rules" not in columns:
-                db.execute("ALTER TABLE commands ADD COLUMN selected_rules TEXT")
-            if "rule_results" not in columns:
-                db.execute("ALTER TABLE commands ADD COLUMN rule_results TEXT NOT NULL DEFAULT '[]'")
             db.execute("""
                 CREATE TABLE IF NOT EXISTS rule_choices (
                     command_id TEXT PRIMARY KEY, rules TEXT NOT NULL,

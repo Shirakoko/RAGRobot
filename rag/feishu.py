@@ -77,9 +77,7 @@ def load_sources(path: Path) -> list[SourceLink]:
         payload = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError) as exc:
         raise ValueError(f"无法读取 {path.name}；请从 feishu_sources.example.json 创建清单并检查 JSON 格式。") from exc
-    # Accept the old image opt-in field so existing local manifests need no manual migration.
-    if (not isinstance(payload, dict) or set(payload) - {"urls", "image_urls"}
-            or not isinstance(payload.get("urls"), list)):
+    if not isinstance(payload, dict) or set(payload) != {"urls"} or not isinstance(payload.get("urls"), list):
         raise ValueError(f'{path.name} 需要 "urls" 数组。')
 
     sources: dict[str, SourceLink] = {}

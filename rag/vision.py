@@ -61,7 +61,7 @@ async def answer_images(question: str, images: list[tuple[str, bytes]], retrieve
         clues = [safe_quote] if safe_quote else []
         if safe_observed:
             clues.append("图片线索（仅供检索）：\n" + safe_observed)
-        return await rag_answer(routing_text(question) or _DEFAULT_QUESTION, [], retriever, quoted="\n\n".join(clues),
+        return await rag_answer(routing_text(question) or _DEFAULT_QUESTION, retriever, quoted="\n\n".join(clues),
                                 search_query=decision.search_query, intent=decision.knowledge, document_images=True)
     if diagnostics is not None and (image_trace.frames or image_trace.errors):
         return await diagnostics.answer(question, quoted=quoted, image_trace=image_trace,

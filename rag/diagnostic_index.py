@@ -92,10 +92,6 @@ class Chunk:
     symbol: str
     text: str
 
-    @property
-    def location(self) -> str:
-        return f"{self.path}:{self.start}–{self.end}"
-
 
 @dataclass(frozen=True)
 class Call:
@@ -366,7 +362,6 @@ def _definitions(tree: ast.AST, path: str):
     """Top-level bindings and methods. Nested functions stay with their caller."""
     defs: dict[str, tuple] = {}
     methods: dict[tuple[str, str], str] = {}
-    classes: set[str] = set()
 
     def walk(body: list[ast.stmt], parent: str = "", in_class: bool = False) -> None:
         for node in body:
@@ -381,11 +376,10 @@ def _definitions(tree: ast.AST, path: str):
                 qual = f"{parent}.{node.name}" if parent else node.name
                 if not parent:
                     defs[node.name] = ("class", path, qual)
-                classes.add(qual)
                 walk(node.body, qual, True)
 
     walk(tree.body)
-    return defs, methods, classes
+    return defs, methods
 
 
 def _local_final(tree: ast.AST, defs: dict[str, tuple]) -> dict[str, tuple | None]:
@@ -545,7 +539,7 @@ def extract_calls(files: list[tuple[str, bytes]]) -> tuple[Call, ...]:
         if not allowed_source(path) or Path(path).suffix.casefold() not in _PYTHON_SUFFIXES:
             continue
         tree = ast.parse(_source_text(data), filename=path)
-        definitions[path], methods[path], _classes = _definitions(tree, path)
+        definitions[path], methods[path] = _definitions(tree, path)
         parsed.append((path, tree))
     file_set = set(definitions)
     finals = {path: _local_final(tree, definitions[path]) for path, tree in parsed}

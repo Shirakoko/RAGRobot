@@ -93,7 +93,7 @@ class OriginalImageSnapshotTests(unittest.TestCase):
         with patch("rag.pipeline.answer_from_images", side_effect=local_path), \
                 patch("rag.pipeline.answer_grounded", new_callable=AsyncMock,
                       return_value=Answer("暂无可引用资料。", "document")):
-            reply = asyncio.run(rag_answer("界面上导出按钮在哪？", [], retriever, document_images=True,
+            reply = asyncio.run(rag_answer("界面上导出按钮在哪？", retriever, document_images=True,
                                            intent=KnowledgeIntent()))
         return reply, visual
 

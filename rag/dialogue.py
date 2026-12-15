@@ -95,7 +95,7 @@ async def reply_to_text(question: str, retriever: GroundedRetriever, *, quoted: 
         reply = await diagnostics.answer(question, quoted=quoted, intent=decision.diagnostic, retriever=retriever)
         return TextReply(reply, "diagnostics")
     if decision.route == "knowledge":
-        reply = await rag_answer(decision.safe_question, [], retriever, quoted=decision.safe_quote,
+        reply = await rag_answer(decision.safe_question, retriever, quoted=decision.safe_quote,
                                  intent=decision.knowledge, document_images=True, search_query=decision.search_query)
         return TextReply(reply, "knowledge")
     if decision.route == "capability":
