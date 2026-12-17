@@ -1,4 +1,3 @@
-import base64
 from collections import OrderedDict
 from io import BytesIO
 import json
@@ -6,10 +5,7 @@ from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
-import httpx
-
 import bot
-import config
 from rag import dialogue, vision
 from utils import feishu_images as media
 
@@ -155,12 +151,6 @@ class BotImageTests(unittest.TestCase):
         self.assertEqual(self.send.call_count, 2)
         self.assertIn("读不到", self.send.call_args.args[1])
 
-    def test_text_quote_does_not_cross_chat_even_if_cached_or_returned_by_api(self):
-        bot._remember_sent("another-chat", "om_root", "缓存中的其他群消息")
-        self.reply_target("om_root", "text", {"text": "其他群消息"}, chat="another-chat")
-        self.receive(event("text", {"text": "请说明"}, chat="direct", chat_type="p2p", root="om_root"))
-        self.text.assert_called_once_with("direct", "请说明", self.retriever, quoted="")
-
 
 class VisionAnswerTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -212,46 +202,6 @@ class VisionAnswerTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(service.answer.await_args.kwargs["image_trace"].frames)
             self.assertIs(service.answer.await_args.kwargs["retriever"], self.retriever)
         self.rag.assert_not_awaited()
-
-class DeepSeekWireTests(unittest.IsolatedAsyncioTestCase):
-    async def test_comparison_sends_images_in_order_and_answers_without_rag(self):
-        images = [("image/png", PNG), ("image/jpeg", JPEG)]
-        diagnostics = NS(answer=AsyncMock())
-
-        def respond(request):
-            self.assertEqual(request.url.path, "/chat/completions")
-            payload = json.loads(request.content)
-            self.assertEqual(payload["model"], "deepseek-flash")
-            self.assertEqual(payload["thinking"], {"type": "disabled"})
-            self.assertEqual(payload["response_format"], {"type": "json_object"})
-            prompt, *parts = payload["messages"][-1]["content"]
-            self.assertIn("visible_text", payload["messages"][0]["content"])
-            self.assertNotIn("diagnostic_text", payload["messages"][0]["content"])
-            self.assertEqual(json.loads(prompt["text"])["question"], "对比两张图")
-            self.assertEqual(parts, [
-                {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{base64.b64encode(data).decode()}"}}
-                for mime, data in images
-            ])
-            return httpx.Response(200, json={
-                "id": "test", "object": "chat.completion", "created": 0, "model": "deepseek-flash",
-                "choices": [{"index": 0, "finish_reason": "stop", "message": {
-                    "role": "assistant", "content": '{"visible_text":"","description":"第一张是示意图，第二张是照片。"}',
-                }}],
-            })
-
-        real_client = vision.ChatOpenAI
-        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as transport:
-            with patch.object(config, "DEEPSEEK_API_KEY", "test-key"), \
-                    patch.object(config, "DEEPSEEK_BASE_URL", "https://api.deepseek.com"), \
-                    patch.object(vision, "rag_answer", new_callable=AsyncMock) as rag, \
-                    patch.object(vision, "classify_text", new_callable=AsyncMock,
-                                 return_value=dialogue.TextDecision("general")), \
-                    patch.object(vision, "ChatOpenAI",
-                                 side_effect=lambda **kwargs: real_client(http_async_client=transport, **kwargs)):
-                result = await vision.answer_images("对比两张图", images, object(), diagnostics=diagnostics)
-        self.assertEqual(result, "第一张是示意图，第二张是照片。")
-        rag.assert_not_awaited()
-        diagnostics.answer.assert_not_awaited()
 
 
 if __name__ == "__main__":

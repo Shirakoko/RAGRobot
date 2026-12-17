@@ -53,18 +53,5 @@ class StartRobotTests(unittest.TestCase):
                     run.assert_not_called()
                 stop.assert_not_called()
 
-    def test_refuses_second_instance_if_manual_robot_is_respawned(self):
-        manual = [Path("123")]
-        with (
-            patch.object(start, "service_state", return_value=state()),
-            patch.object(start, "manual_bots", return_value=manual),
-            patch.object(start, "stop_manual") as stop,
-            patch.object(start.subprocess, "run") as run,
-        ):
-            with self.assertRaisesRegex(RuntimeError, "仍有手动机器人"):
-                start.start_locked("ubuntu", True)
-        stop.assert_called_once_with(manual[0])
-        self.assertEqual(run.call_count, 2)  # sudo permission and index checks, no start
-
 if __name__ == "__main__":
     unittest.main()

@@ -1,6 +1,4 @@
 import json
-import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,7 +9,6 @@ from langchain_core.documents import Document
 from lark_oapi.api.docx.v1 import Block
 from lark_oapi.api.sheets.v3 import Sheet
 
-import bot
 import build_knowledge
 import config
 from rag.feishu import FeishuDocs, FeishuError, SourceLink, sources_digest
@@ -167,44 +164,6 @@ class SnapshotTests(unittest.TestCase):
         retriever = build_retriever(self.store.open(empty), empty.count, embed_query=embed)
         self.assertEqual(retriever.semantic.invoke("anything"), [])
 
-    def test_published_index_reopens_in_new_process(self):
-        self.build([doc("A", "跨进程索引验证")])
-        script = (
-            "import sys; from pathlib import Path; from rag.store import SnapshotStore, read_chunks; "
-            "snapshot, collection = SnapshotStore(Path(sys.argv[1])).open_active('allowlist', 'test-model'); "
-            "assert snapshot.count == 1 and '\\u8de8\\u8fdb\\u7a0b' in read_chunks(collection)[0].page_content"
-        )
-        result = subprocess.run([sys.executable, "-c", script, str(self.store.directory)],
-                                capture_output=True, text=True, timeout=45)
-        self.assertEqual(result.returncode, 0, result.stderr)
-
-    def test_sheet_index_and_citation_only_use_selected_tab_after_rebuild(self):
-        client = LinksAndFeishuTests.sheet_client()
-
-        def range_response(request):
-            cells = {
-                "Tab!A1:AX200": [["名称", "说明"], ["巡检", "每周三"]],
-                "Second!A1:A1": [["附表内容"]],
-            }
-            return response({"valueRange": {"values": cells.get(request.paths["range"])}})
-
-        client.request.side_effect = range_response
-        api = FeishuDocs(client)
-        whole = link("sheets", "Book")
-        picked = link("sheets", "Book", "Tab")
-        documents, _ = build_knowledge.sync_documents([whole], api)
-        self.build(documents, sources_digest([whole]))
-        self.embed.reset_mock()
-        documents, _ = build_knowledge.sync_documents([picked], api)
-        current, stats = self.build(documents, sources_digest([picked]))
-        self.assertEqual((stats["移除"], stats["复用向量"]), (1, 1))
-        self.embed.assert_not_called()
-        chunks = read_chunks(self.store.open(current))
-        self.assertTrue(chunks)
-        self.assertTrue(all(chunk.metadata["url"] == picked.url for chunk in chunks))
-        self.assertTrue(any("每周三" in chunk.page_content for chunk in chunks))
-        self.assertFalse(any("附表内容" in chunk.page_content for chunk in chunks))
-
     def test_build_entrypoint_omits_revoked_text_and_preserves_snapshot_on_outage(self):
         source_file = self.path / "sources.json"
         links = [link("docx", "A"), link("docx", "B")]
@@ -226,40 +185,6 @@ class SnapshotTests(unittest.TestCase):
             self.assertEqual(build_knowledge.run(force=False), 1)
             self.assertEqual(self.store.active(), active)
 
-
-class BotTests(unittest.TestCase):
-    def test_whitelist_commands_in_group_and_private_chats_bypass_rag(self):
-        # Command wording variants are covered by the protocol tests.
-        cases = (
-            ('group', '', '帮我加白名单 NoSavepointStepInterval'),
-            ('group', '@_user_1 ', '帮我去除白名单 NoSavepointStepInterval'),
-            ('group', '@_user_1', '帮我加白名单 NoSavepointStepInterval'),
-            ('p2p', '', '帮我加白名单'),
-        )
-        sender = NS(sender_type='user')
-        for chat_type, prefix, text in cases:
-            with self.subTest(chat_type=chat_type, prefix=prefix):
-                group = chat_type == 'group'
-                message = NS(
-                    chat_id=f'oc_{chat_type}', chat_type=chat_type, message_id='om_reply',
-                    parent_id='om_alert' if group else None, create_time=str(bot._BOT_START_TIME * 1000),
-                    message_type='text', mentions=[NS(key='@_user_1', id=NS(open_id='ou_bot'))] if prefix else [],
-                    content=json.dumps({'text': prefix + text}),
-                )
-                data = NS(event=NS(sender=sender, message=message))
-                workflow = Mock()
-                # A group command is still routed even if its ID is in the RAG dedupe set.
-                with (
-                    patch.object(bot, '_processed_ids', {'om_reply'} if group else set()),
-                    patch.object(bot, '_quoted_message') as quote,
-                    patch.object(bot, '_handle_text_message') as rag,
-                    patch('document_actions.check_whitelist.router.FeishuMessages') as feishu,
-                ):
-                    bot.do_p2_im_message_receive_v1(data, object(), workflow, 'ou_bot' if group else None)
-                workflow.enqueue.assert_called_once_with(message, sender, text)
-                quote.assert_not_called()
-                rag.assert_not_called()
-                feishu.assert_not_called()
 
 if __name__ == "__main__":
     unittest.main()

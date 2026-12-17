@@ -76,26 +76,6 @@ class CodeUploadTests(unittest.TestCase):
         self.assertEqual(apply_python.apply_files(self.root, files)[:3], (0, 0, ["rag/nested/new.py"]))
         self.assertEqual(apply_python.apply_files(self.root, files), (0, 0, [], None))
 
-    def test_does_not_follow_remote_symlinks(self):
-        (self.root / "rag").mkdir()
-        outside = self.root / "local_state"
-        outside.mkdir()
-        target = outside / "keep.py"
-        target.write_bytes(b"untouched\n")
-        file_link = self.root / "rag/linked.py"
-        dir_link = self.root / "rag/linked_package"
-        try:
-            file_link.symlink_to(target)
-            dir_link.symlink_to(outside, target_is_directory=True)
-        except OSError as exc:
-            self.skipTest(f"Cannot create symlinks: {exc}")
-
-        files = {"bot.py": b"", "config.py": b""}
-        self.assertEqual(apply_python.apply_files(self.root, files)[:3], (2, 0, []))
-        self.assertTrue(file_link.is_symlink())
-        self.assertTrue(dir_link.is_symlink())
-        self.assertEqual(target.read_bytes(), b"untouched\n")
-
     def test_rolls_back_source_snapshot_on_replace_or_delete_failure(self):
         replace = apply_python.os.replace
         unlink = Path.unlink

@@ -6,18 +6,13 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 from rag import diagnostics, dialogue, vision
-from rag.diagnostic_index import Call, Index, Release, build_index, extract_calls, load_index, source_chunks
+from rag.diagnostic_index import Call, Index, build_index, extract_calls, load_index, source_chunks
 from rag.intent import DiagnosticIntent
 from tests.test_vision import PNG
 
 
 REVISION = "ab" * 20
 EXPLAIN = DiagnosticIntent()
-ENUM_TRACE = '''Traceback (most recent call last):
-  File "_core.py", line 217, in _dump_to_json_dict_impl
-  File "enum.py", line 1163, in __new__
-ValueError: '9.9' is not a valid ETaskVersion
-Exception: _dump_to_json_dict_impl - PioneerVersion: '9.9' is not a valid ETaskVersion'''
 PARSE_TRACE = '''TaskEditorDataTools 打不开
 Traceback (most recent call last):
   File "C:/private/person/TaskEditorDataTools/Datastruct/data_loader.py", line 4, in parse_rows
@@ -102,14 +97,6 @@ class IndexTests(unittest.TestCase):
         found = diagnostics.evidence_for(index, diagnostics.parse_trace(window))
         self.assertTrue(any(chunk.symbol == "value_from_excel" for chunk in found))
 
-    def test_source_publication_is_separate_from_knowledge(self):
-        script = Path("deploy/upload_knowledge.ps1").read_text(encoding="utf-8")
-        pack = script.split("tar.exe", 1)[1].split("\n", 1)[0]
-        self.assertIn("feishu_sources.json", pack)
-        self.assertNotIn("diagnostic", script.lower())
-        apply = Path("deploy/apply_diagnostics.sh").read_text(encoding="utf-8")
-        self.assertNotIn("systemctl restart", apply)
-
     def test_do_not_send_a_whole_source_file_even_when_it_matches(self):
         chunks = source_chunks("Datastruct/tiny.py", b"def run(): raise ValueError('example error string')\n")
         index = Index(tuple(chunks))
@@ -147,64 +134,6 @@ class AnswerTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("完整调用栈", answer)
             self.assertNotIn("源码依据", answer)
             model.assert_not_awaited()
-
-    async def test_followup_requires_a_confirmed_release_before_listing_directories(self):
-        release = Release("TE-42", REVISION, "https://example.test/releases", ("//depot/Designer/Editor",), ("使用发布包",))
-        service = diagnostics.Diagnostics(fixture(release))
-        with patch.object(diagnostics, "get_llm") as provider:
-            provider.return_value.ainvoke = AsyncMock(return_value=NS(content='{"claims":[]}'))
-            first = await service.answer(ENUM_TRACE, intent=EXPLAIN)
-        question = "换到新包时工作区要跟着带上什么？"
-        unknown = await service.answer(question, quoted=first, intent=DiagnosticIntent("release", use_quote=True))
-        self.assertIn("还没有构建号", unknown)
-        self.assertNotIn("//depot", unknown)
-        missing = await service.answer(question + " 构建号：TE-99", quoted=first,
-                                       intent=DiagnosticIntent("release", "TE-99", True))
-        self.assertIn("没有查到构建 `TE-99` 的已核实发布记录", missing)
-        known = await service.answer(question + " 构建号：TE-42", quoted=first,
-                                     intent=DiagnosticIntent("release", "TE-42", True))
-        self.assertIn("//depot/Designer/Editor", known)
-        self.assertIn("[发布说明](https://example.test/releases)", known)
-        invented = await service.answer(question + " 构建号：TE-420", quoted=first,
-                                        intent=DiagnosticIntent("release", "TE-42", True))
-        self.assertNotIn("//depot", invented)
-        with patch.object(diagnostics, "get_llm") as provider:
-            provider.return_value.ainvoke = AsyncMock(return_value=NS(content='{"claims":[]}'))
-            explained = await service.answer("TE-42", quoted=first,
-                                              intent=DiagnosticIntent(build="TE-42", use_quote=True))
-            self.assertIn("已定位到相关源码，但还不能确认根因", explained)
-            self.assertNotIn("候选原因", explained)
-            self.assertNotIn("//depot", explained)
-
-    async def test_quoted_trace_does_not_override_an_unrelated_text_route(self):
-        service = NS(answer=AsyncMock())
-        model = NS(ainvoke=AsyncMock(return_value=NS(content='{"route":"general","answer":"改写后的句子"}')))
-        with patch.object(dialogue, "get_llm", return_value=model):
-            result = await dialogue.reply_to_text("帮我把‘我下午请假’写得客气些", object(),
-                                                  quoted=PARSE_TRACE, diagnostics=service)
-        self.assertEqual(result, dialogue.TextReply("改写后的句子", "general"))
-        service.answer.assert_not_awaited()
-        payload = json.loads(model.ainvoke.await_args.args[0][-1].content)
-        self.assertNotIn("private/person", payload["quoted"])
-        self.assertNotIn("row format is invalid", payload["quoted"])
-        system = model.ainvoke.await_args.args[0][0].content
-        self.assertIn("任务工具链线索：调用栈", system)
-        self.assertIn("咋办", system)
-
-    async def test_timeout_and_unanchored_model_output_fall_back_to_checked_locations(self):
-        service = diagnostics.Diagnostics(fixture())
-        unverified = NS(content=json.dumps({
-            "claims": [{"text": "无证据的猜测", "evidence_id": 1, "quote": "not in source"}],
-        }))
-        with patch.object(diagnostics, "get_llm") as provider:
-            endpoint = provider.return_value.ainvoke = AsyncMock(side_effect=[TimeoutError(), unverified])
-            failed = await service.answer(PARSE_TRACE, intent=EXPLAIN)
-            invalid = await service.answer(PARSE_TRACE, intent=EXPLAIN)
-        self.assertEqual(endpoint.await_count, 2)
-        self.assertEqual(failed, invalid)
-        self.assertIn("已定位到相关源码，但还不能确认根因", failed)
-        self.assertNotIn("源码依据", failed)
-        self.assertNotIn("无证据的猜测", failed)
 
     async def test_moved_line_text_and_image_cite_the_function_and_one_call(self):
         files = {

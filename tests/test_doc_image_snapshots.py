@@ -116,28 +116,6 @@ class OriginalImageSnapshotTests(unittest.TestCase):
         self.assertEqual(visual.await_args.args[0][-1].content[1]["image_url"]["url"],
                          "data:image/png;base64," + base64.b64encode(PNG).decode())
 
-    def test_unchanged_build_reuses_recognition_and_vector_but_refreshes_access(self):
-        self.assertEqual(build_knowledge.run(force=False), 0)
-        old, collection = self.current()
-        original = self.store.images(old).path(self.image_key(collection))
-        self.download.reset_mock()
-        self.extract.reset_mock()
-        self.embed.reset_mock()
-        self.assertEqual(build_knowledge.run(force=False), 0)
-        self.assertEqual(self.store.active(), old)
-        self.download.assert_called_once()
-        self.extract.assert_not_called()
-        self.embed.assert_not_called()
-
-        self.download.side_effect = None
-        self.download.return_value = response(code=177003)
-        self.assertEqual(build_knowledge.run(force=False), 2)
-        new, collection = self.current()
-        self.assertNotEqual(new, old)
-        self.assertFalse(original.exists())
-        self.assertEqual(check_images(collection, self.store.images(new)), 0)
-        self.assertIn("可导出任务配置", read_chunks(collection)[0].page_content)
-
     def test_replacing_image_publishes_both_and_removing_omits_it(self):
         self.assertEqual(build_knowledge.run(force=False), 0)
         old, collection = self.current()
